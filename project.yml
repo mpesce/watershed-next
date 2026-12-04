@@ -1,0 +1,84 @@
+# XcodeGen spec. Generate the Xcode project with:  xcodegen generate
+name: watershed-next
+options:
+  bundleIdPrefix: com.mpesce
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    # Free "Personal Team": fine for running on your own devices (signing lasts 7 days).
+    DEVELOPMENT_TEAM: NSWYMK456D
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+packages:
+  WatershedNextCore:
+    path: Packages/WatershedNextCore
+
+schemes:
+  watershed-next:
+    build:
+      targets:
+        watershed-next: all
+    run:
+      # Debug builds add Metal API validation overhead; measure Release.
+      config: Release
+    profile:
+      config: Release
+    archive:
+      config: Release
+
+targets:
+  watershed-next:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+    dependencies:
+      - package: WatershedNextCore
+        product: WatershedNextCore
+    entitlements:
+      path: App/watershed-next.entitlements
+      properties:
+        # More of the phone's RAM than the default per-app limit (6 GiB on iPhone 18 Pro).
+        com.apple.developer.kernel.increased-memory-limit: true
+        # No extended-virtual-addressing: free teams can't have it. On iOS the engine maps only the
+        # always-used tensors and reads experts with pread (EngineConfig.mapTensorsOnly).
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: watershed-next
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: >-
+          watershed-next serves an OpenAI-compatible API on port 33335 to other
+          devices on your local network.
+        # The model folder goes into Documents (Finder file sharing or devicectl copy).
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: false
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mpesce.watershed-next
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: YES
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
