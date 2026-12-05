@@ -11,6 +11,15 @@
 #pragma once
 #import <Metal/Metal.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/param.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 
 static double q4_now_s(void) {
     struct timespec ts;
@@ -72,7 +81,7 @@ typedef struct {
     __unsafe_unretained id<MTLCommandQueue> queue;
     __unsafe_unretained id<MTLComputePipelineState> p_mm[9][2], p_mg[9][3], p_mmf32, p_norm, p_premix, p_mix, p_inject, p_copy,
         p_conv, p_qknorm, p_gates, p_scan, p_outnorm, p_rope, p_blockkey, p_scores, p_topk, p_attn, p_attn_g, p_attn_part, p_attn_merge, p_keep_warm, p_swiglu,
-        p_combine, p_plegate, p_pleconv;
+        p_combine, p_plegate, p_pleconv, p_rope_h, p_copy_h, p_attn_h, p_attn_g_h, p_attn_part_h;
     Q4GL L[Q4_MAX_LAYERS];
     Q4GQ lm_head;
     Q4GH mixer;
@@ -87,6 +96,7 @@ typedef struct {
     __unsafe_unretained id<MTLBuffer> xf, logits, ind;
     __unsafe_unretained id<MTLSharedEvent> ev;  // GPU <-> CPU hand-off at each layer's routing
     int profile;                       // one command buffer per component, GPU time per component
+    int kv_half;                       // K / V caches in float16 (q4g_kv_half at init)
     double prof_t[16];
     long prof_n[16];
     uint64_t evv;
@@ -108,9 +118,102 @@ typedef struct {
     volatile int keep_warm_on;        // keep-warm loop running (q4g_keep_warm)
     uint64_t io_hit, io_miss;         // bytes copied from resident pages / read with pread
     uint64_t lat_hist[24];            // per-expert read latency, bucket i: [2^i, 2^(i+1)) microseconds
+    // Expert pool (pool_n > 0): staging holds pool_n experts across tokens. An expert already there is
+    // used in place; a miss takes the least recently used slot that this layer does not need. Decode
+    // moves what it uses to the front; prefill leaves the order alone, so a long prompt cycles through
+    // the slots at the back instead of flushing the experts decode keeps using.
+    int pool_n, pool_head, pool_tail;
+    unsigned pool_stamp, *pool_pin;
+    int *pool_slot, *pool_ex, *pool_prev, *pool_next;
+    int fd_x[Q4_MAX_FILES];           // descriptors for expert reads (F_NOCACHE with the pool; kept open
+                                      // for the engine's lifetime, which is the process's)
+    uint64_t pool_hit_bytes;          // expert bytes used in place from the pool
+    // Expert reads run on other threads, which must not q4_die (a longjmp onto another thread's stack):
+    // they record the first failure here and the caller dies after the reads.
+    int io_err;
+    char io_err_msg[256];
+    void *cb_live;                    // the chunk's command buffer while it can wait on a hand-off (retained)
+    // Measurement only (env Q4G_PREDICT_OUT): layer l+1's router applied to layer l's MoE input; the
+    // top Q4G_PRED_N per token and layer go to the file, int32 [S][layers][Q4G_PRED_N] (layer 0: -1).
+    FILE *pred_f;
+    __unsafe_unretained id<MTLBuffer> rlp;
+    int *pred;                        // [smax][layers][Q4G_PRED_N] for the current chunk
 } Q4GPU;
+#define Q4G_PRED_N 16
 
 static size_t q4g_page;
+
+// Expert pool and read options, set before q4g_init; the environment (Q4G_POOL_MB, Q4G_POOL_NOCACHE,
+// Q4G_IO_THREADS) overrides them.
+static int q4g_pool_mb = 0;       // > 0: keep this many MB of experts across tokens (Q4GPU.pool_n)
+static int q4g_pool_nocache = 1;  // with the pool: read expert misses with F_NOCACHE (no page-cache copy)
+static int q4g_io_threads = 0;    // > 0: expert reads on this many dedicated threads; 0: dispatch_apply
+static int q4g_kv_half = 0;       // QSA K / V caches in float16 (half the memory); env Q4G_KV_HALF
+static long q4g_fail_read = 0;    // test hook (env Q4G_FAIL_READ=N): the Nth expert read from now fails
+static int q4g_snapshots = 0;     // state snapshots the caller allocates after init (prompt cache);
+                                  // the automatic pool budgets for them
+
+// Expert reads on q4g_io_threads dedicated threads. Each blocks in pread, so the thread count is the
+// number of reads in flight; dispatch_apply runs about one per CPU core.
+static pthread_mutex_t q4io_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t q4io_cv = PTHREAD_COND_INITIALIZER, q4io_done = PTHREAD_COND_INITIALIZER;
+static void (^q4io_job)(size_t);
+static size_t q4io_n;
+static _Atomic size_t q4io_next;
+static uint64_t q4io_gen;
+static int q4io_nthreads, q4io_finished;
+
+static void *q4io_worker(void *arg) {
+    (void)arg;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&q4io_mu);
+        while (q4io_gen == seen) pthread_cond_wait(&q4io_cv, &q4io_mu);
+        seen = q4io_gen;
+        void (^job)(size_t) = q4io_job;
+        const size_t n = q4io_n;
+        pthread_mutex_unlock(&q4io_mu);
+        for (size_t i; (i = atomic_fetch_add(&q4io_next, 1)) < n;) job(i);
+        pthread_mutex_lock(&q4io_mu);
+        if (++q4io_finished == q4io_nthreads) pthread_cond_signal(&q4io_done);
+        pthread_mutex_unlock(&q4io_mu);
+    }
+    return NULL;
+}
+
+static void q4g_par(size_t n, void (^job)(size_t)) {
+    if (q4g_io_threads <= 0 || n < 2) {
+        dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), job);
+        return;
+    }
+    if (!q4io_nthreads) {
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INITIATED, 0);
+        int started = 0;
+        for (; started < q4g_io_threads; started++) {
+            pthread_t th;
+            if (pthread_create(&th, &at, q4io_worker, NULL)) break;
+            pthread_detach(th);
+        }
+        pthread_attr_destroy(&at);
+        if (started < q4g_io_threads) fprintf(stderr, "qwen4: started %d of %d I/O threads\n", started, q4g_io_threads);
+        if (!started) {  // none: fall back to dispatch_apply from now on
+            q4g_io_threads = 0;
+            dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), job);
+            return;
+        }
+        q4io_nthreads = started;  // the workers count themselves against this
+    }
+    pthread_mutex_lock(&q4io_mu);
+    q4io_job = job, q4io_n = n, q4io_finished = 0;
+    atomic_store(&q4io_next, 0);
+    q4io_gen++;
+    pthread_cond_broadcast(&q4io_cv);
+    while (q4io_finished < q4io_nthreads) pthread_cond_wait(&q4io_done, &q4io_mu);
+    q4io_job = nil;
+    pthread_mutex_unlock(&q4io_mu);
+}
 
 static id q4g_hold(id o, const char *what) {
     if (!o) q4_die("Metal allocation failed: %s", what);
@@ -169,6 +272,8 @@ static id<MTLComputePipelineState> q4g_pipe(Q4GPU *g, id<MTLLibrary> lib, NSStri
 // cap: context length; smax: largest chunk.
 static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int smax) {
     memset(g, 0, sizeof(*g));
+    if (getenv("Q4G_KV_HALF")) q4g_kv_half = atoi(getenv("Q4G_KV_HALF"));
+    g->kv_half = q4g_kv_half;
     q4g_keep = [NSMutableArray array];
     q4g_page = getpagesize();
     g->m = m;
@@ -177,7 +282,7 @@ static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int
     const Q4Config *c = &m->c;
     if (c->lin_dk != 128 || c->lin_dv % 32) q4_die("gdn_scan assumes key head dim 128 (got %d)", c->lin_dk);
     if (c->head_dim > 512 || c->idx_dim > 512) q4_die("head dims above 512 are not supported");
-    if (cap / c->idx_ratio > 4096) q4_die("context %d: QSA top-k on the GPU supports up to %d tokens", cap, 4096 * c->idx_ratio);
+    if (c->idx_budget / c->idx_ratio > 2048) q4_die("QSA budget of %d blocks: the GPU top-k keeps at most 2048", c->idx_budget / c->idx_ratio);
     if (c->idx_budget + c->idx_ratio - 1 > 2304) q4_die("QSA budget too large for qsa_attn");
     id<MTLDevice> dev = q4g_hold(MTLCreateSystemDefaultDevice(), "device");
     g->dev = dev;
@@ -204,6 +309,8 @@ static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int
     P(p_gates, "gdn_gates"); P(p_scan, "gdn_scan"); P(p_outnorm, "gdn_out_norm"); P(p_rope, "norm_rope_heads");
     P(p_blockkey, "qsa_block_key"); P(p_scores, "qsa_scores"); P(p_topk, "qsa_topk"); P(p_attn, "qsa_attn"); P(p_attn_g, "qsa_attn_g"); P(p_attn_part, "qsa_attn_part");
     P(p_attn_merge, "qsa_attn_merge"); P(p_keep_warm, "keep_warm");
+    P(p_rope_h, "norm_rope_heads_h"); P(p_copy_h, "copy_rows_h"); P(p_attn_h, "qsa_attn_h"); P(p_attn_g_h, "qsa_attn_g_h");
+    P(p_attn_part_h, "qsa_attn_part_h");
     P(p_swiglu, "swiglu"); P(p_combine, "moe_combine"); P(p_plegate, "ple_gate"); P(p_pleconv, "ple_conv");
 #undef P
     const int d = c->hidden, hcd = c->hc * d, kd = c->lin_nk * c->lin_dk, vd = c->lin_nv * c->lin_dv, cd = 2 * kd + vd;
@@ -216,7 +323,7 @@ static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int
             G->idx = q4g_qt(g, &L->idx_qk);
             G->q_norm = q4g_copy(g, L->q_norm, c->head_dim), G->k_norm = q4g_copy(g, L->k_norm, c->head_dim);
             G->iq_norm = q4g_copy(g, L->iq_norm, c->idx_dim), G->ik_norm = q4g_copy(g, L->ik_norm, c->idx_dim);
-            G->kc = q4g_buf(g, (size_t)cap * kvd * 4), G->vc = q4g_buf(g, (size_t)cap * kvd * 4);
+            G->kc = q4g_buf(g, (size_t)cap * kvd * (g->kv_half ? 2 : 4)), G->vc = q4g_buf(g, (size_t)cap * kvd * (g->kv_half ? 2 : 4));
             G->raw = q4g_buf(g, (size_t)cap * c->idx_dim * 4);
             G->bk = q4g_buf(g, (size_t)(cap / c->idx_ratio + 1) * c->idx_dim * 4);
         } else {
@@ -246,7 +353,7 @@ static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int
     const int lr = c->hc_lowrank, TK = c->topk, MI = c->moe_inter, SI = c->shared_inter;
     g->sc_stride = cap / c->idx_ratio + 1;
 #define B(field, floats) g->field = q4g_buf(g, (size_t)(floats) * 4)
-    B(h, S * hcd); B(hin, S * hcd); B(n, S * hcd); B(dn, S * (lr + c->hc)); B(t, S * lr); B(wup, S * hcd);
+    B(h, S * hcd); B(n, S * hcd); B(dn, S * (lr + c->hc)); B(t, S * lr); B(wup, S * hcd);
     B(xa, S * d); B(ia, S * c->hc); B(ya, S * d); B(xm, S * d); B(im, S * c->hc); B(ym, S * d);
     B(qkv, S * cd); B(z, S * vd); B(av, S * c->lin_nv); B(bv, S * c->lin_nv); B(cout, S * cd);
     B(gg, S * c->lin_nv); B(beta, S * c->lin_nv); B(yv, S * vd);
@@ -257,8 +364,15 @@ static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int
     B(scores, S * g->sc_stride); B(selb, S * KB); B(fsel, S * KB);
     B(rl, S * c->n_experts); B(wts, S * TK); B(eo, S * TK * d); B(g8, S * TK * MI); B(u8, S * TK * MI);
     B(act, S * TK * MI); B(shg, S * SI); B(shu, S * SI); B(sha, S * SI); B(sh, S * d); B(sgt, S);
-    B(seg, 2 * c->n_experts); B(idx, S * TK);
-    B(pemb, S * c->ple_dim); B(pkey, S * hcd); B(pval, S * d); B(pgated, S * hcd); B(pnc, S * hcd); B(pout, S * hcd);
+    B(seg, 3 * c->n_experts); B(idx, S * TK);
+    B(pemb, S * c->ple_dim); B(pval, S * d);
+    // The engram's [S][hcd] scratch shares buffers that are idle while it runs (start of its layer, up to
+    // that layer's hand-off): the gated residual's temporaries (n, wup; rewritten by the next hc step),
+    // the routed-expert outputs (eo, written after the hand-off) and the QSA projections (qraw, used
+    // only in QSA layers). pout outlives the step only for the "ple" dump at the hand-off.
+    if ((size_t)2 * c->n_heads * c->head_dim < (size_t)hcd || (size_t)TK * d < (size_t)hcd) q4_die("engram scratch does not fit its aliases");
+    g->pkey = g->n, g->pgated = g->wup, g->pnc = g->eo, g->pout = g->qraw;
+    if (c->ple_layer >= 0 && c->is_attn[c->ple_layer]) q4_die("engram on a QSA layer: pout would share qraw");
     B(pstate, (size_t)(c->ple_conv_k - 1) * c->ngram * hcd);
     B(xf, S * d); B(logits, (size_t)Q4G_LOGIT_ROWS * c->vocab); B(ind, 16);
     // RoPE table [position][rd]: cos then sin of the rd/2 frequencies, computed as the CPU reference does.
@@ -281,9 +395,66 @@ static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int
     }
     g->slot = (o + q4g_page - 1) & ~(q4g_page - 1);
     g->nslots = (int)(S * TK < (size_t)c->n_experts ? S * TK : (size_t)c->n_experts);
+    if (getenv("Q4G_POOL_MB")) q4g_pool_mb = atoi(getenv("Q4G_POOL_MB"));
+    if (getenv("Q4G_POOL_NOCACHE")) q4g_pool_nocache = atoi(getenv("Q4G_POOL_NOCACHE"));
+    if (getenv("Q4G_IO_THREADS")) q4g_io_threads = atoi(getenv("Q4G_IO_THREADS"));
+    if (getenv("Q4G_FAIL_READ")) q4g_fail_read = atol(getenv("Q4G_FAIL_READ"));
+    for (int f = 0; f < m->st.nfiles; f++) g->fd_x[f] = m->st.fd[f];
+    int pool_mb = q4g_pool_mb;
+#if TARGET_OS_IPHONE
+    if (pool_mb < 0) {  // all the memory left after loading, less -pool_mb MB of headroom
+        // and less the prompt-cache snapshots the caller allocates afterwards (they fill on first use)
+        size_t state = g->pstate.length;
+        for (int l = 0; l < c->n_layers; l++)
+            if (!c->is_attn[l]) state += g->L[l].conv_state.length + g->L[l].ssm.length;
+        const long avail_mb = (long)(os_proc_available_memory() / 1000000);
+        const long snap_mb = (long)((size_t)q4g_snapshots * state / 1000000);
+        const long want = avail_mb + pool_mb - snap_mb;
+        pool_mb = want > 0 ? (int)want : 0;
+        fprintf(stderr, "qwen4: %ld MB available after loading; expert pool %d MB (%ld MB kept for snapshots)\n",
+                avail_mb, pool_mb, snap_mb);
+    }
+#endif
+    if (pool_mb > 0) {
+        const int all = c->n_layers * c->n_experts;
+        int n = (int)((uint64_t)pool_mb * 1000000 / g->slot);
+        const int lim = (int)(dev.maxBufferLength / g->slot);  // the pool is one Metal buffer
+        if (n > lim) {
+            fprintf(stderr, "qwen4: expert pool capped at Metal's buffer limit, %.0f MB\n", (double)lim * g->slot / 1e6);
+            n = lim;
+        }
+        if (n < c->n_experts + 64) {  // a prefill layer can use every expert
+            n = c->n_experts + 64;
+            fprintf(stderr, "qwen4: expert pool raised to its minimum, %.0f MB\n", (double)n * g->slot / 1e6);
+        }
+        if (n > all) n = all;
+        g->pool_n = g->nslots = n;
+        g->pool_slot = q4_alloc(all * sizeof(int)), g->pool_ex = q4_alloc(n * sizeof(int));
+        g->pool_prev = q4_alloc(n * sizeof(int)), g->pool_next = q4_alloc(n * sizeof(int));
+        g->pool_pin = q4_alloc(n * sizeof(unsigned));
+        for (int x = 0; x < all; x++) g->pool_slot[x] = -1;
+        for (int s = 0; s < n; s++) g->pool_ex[s] = -1, g->pool_prev[s] = s - 1, g->pool_next[s] = s + 1 < n ? s + 1 : -1, g->pool_pin[s] = 0;
+        g->pool_head = 0, g->pool_tail = n - 1;
+        if (q4g_pool_nocache)
+            for (int f = 0; f < m->st.nfiles; f++) {
+                char path[MAXPATHLEN];
+                if (fcntl(m->st.fd[f], F_GETPATH, path) == -1) q4_die("F_GETPATH failed");
+                const int fd = open(path, O_RDONLY);
+                if (fd < 0 || fcntl(fd, F_NOCACHE, 1) == -1) q4_die("cannot open %s without caching", path);
+                g->fd_x[f] = fd;
+            }
+    }
+    if (g->slot * g->nslots > dev.maxBufferLength)
+        q4_die("expert staging of %.0f MB exceeds Metal's buffer limit (%.0f MB)", g->slot * g->nslots / 1e6, dev.maxBufferLength / 1e6);
     g->staging = q4g_buf(g, g->slot * g->nslots);
     g->rows = q4_alloc(S * Q4_MAX_PLE_HEADS * sizeof(int64_t));
     g->ids_tk = q4_alloc(S * TK * sizeof(int));
+    if (getenv("Q4G_PREDICT_OUT")) {
+        g->pred_f = fopen(getenv("Q4G_PREDICT_OUT"), "wb");
+        if (!g->pred_f) q4_die("cannot write %s", getenv("Q4G_PREDICT_OUT"));
+        g->rlp = q4g_buf(g, (size_t)S * c->n_experts * 4);
+        g->pred = q4_alloc((size_t)S * c->n_layers * Q4G_PRED_N * sizeof(int));
+    }
     g->cpu.ple_prev[0] = g->cpu.ple_prev[1] = c->eos;
     g->mmap_reads = 1;
     g->gemm = 1;
@@ -347,13 +518,17 @@ static void q4g_mm_experts(id<MTLComputeCommandEncoder> e, Q4GPU *g, int l, int 
                         threadsPerThreadgroup:MTLSizeMake(gemm ? 128 : 256, 1, 1)];
 }
 
-static void q4g_copy_rows(id<MTLComputeCommandEncoder> e, Q4GPU *g, id<MTLBuffer> src, NSUInteger so, uint src_stride,
-                          id<MTLBuffer> dst, NSUInteger dof, uint dst_stride, uint cols, uint rows) {
-    [e setComputePipelineState:g->p_copy];
+static void q4g_copy_rows_p(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, id<MTLBuffer> src, NSUInteger so,
+                            uint src_stride, id<MTLBuffer> dst, NSUInteger dof, uint dst_stride, uint cols, uint rows) {
+    [e setComputePipelineState:p];
     q4g_bind(e, src, so, 0), q4g_bind(e, dst, dof, 1);
     uint a[3] = {cols, src_stride, dst_stride};
     [e setBytes:a length:sizeof a atIndex:2];
     q4g_threads2(e, cols, rows);
+}
+static void q4g_copy_rows(id<MTLComputeCommandEncoder> e, Q4GPU *g, id<MTLBuffer> src, NSUInteger so, uint src_stride,
+                          id<MTLBuffer> dst, NSUInteger dof, uint dst_stride, uint cols, uint rows) {
+    q4g_copy_rows_p(e, g->p_copy, src, so, src_stride, dst, dof, dst_stride, cols, rows);
 }
 
 // Gated residual for S tokens: x = mix of the normalised streams; inject per stream when combining.
@@ -430,14 +605,19 @@ static void q4g_gdn_enc(id<MTLComputeCommandEncoder> e, Q4GPU *g, int l, int S) 
     q4g_mm(e, g, &G->out_proj, g->yv, 0, vd, g->ya, 0, d, S);
 }
 
-static void q4g_rope_enc(id<MTLComputeCommandEncoder> e, Q4GPU *g, id<MTLBuffer> in, NSUInteger io, uint in_stride, uint in_tok,
-                         Q4GB w, id<MTLBuffer> out, NSUInteger oo, uint out_stride, uint out_tok, int heads, uint D, int S, uint pos0) {
+static void q4g_rope_enc_p(id<MTLComputeCommandEncoder> e, Q4GPU *g, id<MTLComputePipelineState> p, id<MTLBuffer> in, NSUInteger io,
+                           uint in_stride, uint in_tok, Q4GB w, id<MTLBuffer> out, NSUInteger oo, uint out_stride, uint out_tok,
+                           int heads, uint D, int S, uint pos0) {
     const Q4Config *c = &g->m->c;
-    [e setComputePipelineState:g->p_rope];
+    [e setComputePipelineState:p];
     q4g_bind(e, in, io, 0), q4g_bind(e, w.b, w.off, 1), q4g_bind(e, out, oo, 2), q4g_bind(e, g->rope, 0, 4);
     Q4GRopeArgs a = {D, in_stride, out_stride, (uint)c->rotary_dim, in_tok, out_tok, pos0, 0, c->eps};
     [e setBytes:&a length:sizeof a atIndex:3];
     q4g_groups(e, heads, S, 256);
+}
+static void q4g_rope_enc(id<MTLComputeCommandEncoder> e, Q4GPU *g, id<MTLBuffer> in, NSUInteger io, uint in_stride, uint in_tok,
+                         Q4GB w, id<MTLBuffer> out, NSUInteger oo, uint out_stride, uint out_tok, int heads, uint D, int S, uint pos0) {
+    q4g_rope_enc_p(e, g, g->p_rope, in, io, in_stride, in_tok, w, out, oo, out_stride, out_tok, heads, D, S, pos0);
 }
 
 // Forced QSA selection (parity bisection, q4_force_qsa from qwen4_ref.h): the oracle's blocks for the
@@ -472,8 +652,10 @@ static void q4g_qsa_enc(id<MTLComputeCommandEncoder> e, Q4GPU *g, int l, int pos
     q4g_mm(e, g, &G->v, g->xa, 0, d, g->vraw, 0, kvd, S);
     q4g_mm(e, g, &G->idx, g->xa, 0, d, g->iqraw, 0, iqd, S);
     q4g_rope_enc(e, g, g->qraw, 0, 2 * D, 2 * H * D, G->q_norm, g->qr, 0, D, H * D, H, D, S, pos0);
-    q4g_rope_enc(e, g, g->kraw, 0, D, kvd, G->k_norm, G->kc, (NSUInteger)pos0 * kvd * 4, D, kvd, KV, D, S, pos0);
-    q4g_copy_rows(e, g, g->vraw, 0, kvd, G->vc, (NSUInteger)pos0 * kvd * 4, kvd, kvd, S);
+    const NSUInteger es = g->kv_half ? 2 : 4;  // K / V cache element size
+    q4g_rope_enc_p(e, g, g->kv_half ? g->p_rope_h : g->p_rope, g->kraw, 0, D, kvd, G->k_norm, G->kc, (NSUInteger)pos0 * kvd * es,
+                   D, kvd, KV, D, S, pos0);
+    q4g_copy_rows_p(e, g->kv_half ? g->p_copy_h : g->p_copy, g->vraw, 0, kvd, G->vc, (NSUInteger)pos0 * kvd * es, kvd, kvd, S);
     q4g_copy_rows(e, g, g->iqraw, IH * ID * 4, iqd, G->raw, (NSUInteger)pos0 * ID * 4, ID, ID, S);
     const uint nb0 = pos0 / R, nb1 = (pos0 + S) / R;  // blocks completing in this chunk
     if (nb1 > nb0) {
@@ -500,7 +682,7 @@ static void q4g_qsa_enc(id<MTLComputeCommandEncoder> e, Q4GPU *g, int l, int pos
     // threadgroups (2 per token): decode at 6K context measured 17.8 tok/s with it, 19.1 with qsa_attn.
     const int grouped = g->attn_grouped && D == 256 && H == 8 * KV && S >= 16;
     if (g->attn_grouped && D == 256 && H == 8 * KV && S < 16) {  // split-K over 8 parts, then merge
-        [e setComputePipelineState:g->p_attn_part];
+        [e setComputePipelineState:g->kv_half ? g->p_attn_part_h : g->p_attn_part];
         q4g_bind(e, g->qr, 0, 0), q4g_bind(e, G->kc, 0, 1), q4g_bind(e, G->vc, 0, 2);
         q4g_bind(e, forced ? g->fsel : g->selb, 0, 3), q4g_bind(e, g->attp, 0, 4);
         [e setBytes:&qa length:sizeof qa atIndex:5];
@@ -512,7 +694,7 @@ static void q4g_qsa_enc(id<MTLComputeCommandEncoder> e, Q4GPU *g, int l, int pos
         q4g_mm(e, g, &G->o, g->att, 0, H * D, g->ya, 0, d, S);
         return;
     }
-    [e setComputePipelineState:grouped ? g->p_attn_g : g->p_attn];
+    [e setComputePipelineState:grouped ? (g->kv_half ? g->p_attn_g_h : g->p_attn_g) : (g->kv_half ? g->p_attn_h : g->p_attn)];
     q4g_bind(e, g->qr, 0, 0), q4g_bind(e, G->kc, 0, 1), q4g_bind(e, G->vc, 0, 2);
     q4g_bind(e, forced ? g->fsel : g->selb, 0, 3), q4g_bind(e, g->qraw, 0, 4), q4g_bind(e, g->att, 0, 5);
     [e setBytes:&qa length:sizeof qa atIndex:6];
@@ -580,17 +762,71 @@ static int q4g_resident(const uint8_t *p, size_t n) {
     return 1;
 }
 
-// Expert bytes into staging: from the mapping when resident (a plain copy), else pread.
-static void q4g_fetch(Q4GPU *g, int file, uint8_t *dst, size_t n, uint64_t off) {
+// Records the first expert-read failure (any thread); the caller dies after the reads.
+static void q4g_io_fail(Q4GPU *g, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void q4g_io_fail(Q4GPU *g, const char *fmt, ...) {
+    if (__atomic_exchange_n(&g->io_err, 1, __ATOMIC_ACQ_REL)) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g->io_err_msg, sizeof g->io_err_msg, fmt, ap);
+    va_end(ap);
+}
+
+// Expert bytes into staging: from the mapping when resident (a plain copy), else pread. Never dies
+// (it runs on the I/O threads): returns 0, or -1 after q4g_io_fail.
+static int q4g_fetch(Q4GPU *g, int file, uint8_t *dst, size_t n, uint64_t off) {
+    if (q4g_fail_read > 0 && __atomic_sub_fetch(&q4g_fail_read, 1, __ATOMIC_RELAXED) == 0) {
+        memset(dst, 0xA5, n / 2);  // a partial read, as a failing device might leave
+        q4g_io_fail(g, "injected read failure (Q4G_FAIL_READ)");
+        return -1;
+    }
     const uint8_t *map = g->m->st.map[file];
     if (g->mmap_reads && map && q4g_resident(map + off, n)) {
         const uint8_t *src = map + off;
         memcpy(dst, src, n);
         __atomic_fetch_add(&g->io_hit, n, __ATOMIC_RELAXED);
-    } else {
-        q4_pread_all(g->m->st.fd[file], dst, n, off);
-        __atomic_fetch_add(&g->io_miss, n, __ATOMIC_RELAXED);
+        return 0;
     }
+    for (size_t done = 0; done < n;) {
+        const ssize_t r = pread(g->fd_x[file], dst + done, n - done, off + done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            q4g_io_fail(g, "pread of %zu bytes at %llu failed (got %zd, %s)", n, (unsigned long long)(off + done), r,
+                        r < 0 ? strerror(errno) : "end of file");
+            return -1;
+        }
+        done += (size_t)r;
+    }
+    __atomic_fetch_add(&g->io_miss, n, __ATOMIC_RELAXED);
+    return 0;
+}
+
+// Forget every pooled expert (after an error, a slot may hold a partial read).
+static void q4g_pool_clear(Q4GPU *g) {
+    if (!g->pool_n) return;
+    const int all = g->m->c.n_layers * g->m->c.n_experts;
+    for (int x = 0; x < all; x++) g->pool_slot[x] = -1;
+    for (int s = 0; s < g->pool_n; s++) g->pool_ex[s] = -1;
+}
+
+// After an error (q4_die longjmps out of the hand-offs): let the chunk's command buffer run to its end
+// (it would wait on the hand-off events forever and block the queue), then drop it.
+static void q4g_release(Q4GPU *g) {
+    if (g->ev.signaledValue < g->evv) g->ev.signaledValue = g->evv;
+    if (g->cb_live) {
+        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)g->cb_live;
+        g->cb_live = NULL;
+        [cb waitUntilCompleted];
+    }
+}
+
+static void q4g_pool_front(Q4GPU *g, int s) {
+    if (g->pool_head == s) return;
+    const int p = g->pool_prev[s], n = g->pool_next[s];
+    if (p >= 0) g->pool_next[p] = n;
+    if (n >= 0) g->pool_prev[n] = p; else g->pool_tail = p;
+    g->pool_prev[s] = -1, g->pool_next[s] = g->pool_head;
+    g->pool_prev[g->pool_head] = s, g->pool_head = s;
 }
 
 static int q4g_route_and_read(Q4GPU *g, int l, int pos0, int S) {
@@ -642,31 +878,58 @@ static int q4g_route_and_read(Q4GPU *g, int l, int pos0, int S) {
         if (!count[e]) continue;
         if (nu >= g->nslots) q4_die("more experts than staging slots");
         slot_of[e] = nu, used[nu] = e;
-        seg[2 * nu] = off, seg[2 * nu + 1] = 0;
+        seg[3 * nu] = off, seg[3 * nu + 1] = 0, seg[3 * nu + 2] = nu;
         off += count[e];
         if (count[e] > mx) mx = count[e];
         nu++;
     }
     for (int i = 0; i < S * TK; i++) {
         const int s = slot_of[ids[i]];
-        idx[seg[2 * s] + seg[2 * s + 1]++] = i;
+        idx[seg[3 * s] + seg[3 * s + 1]++] = i;
     }
     const int T = S == 1 ? 1 : g->gemm ? g->ex_tt : 16;  // as q4g_mm_experts chooses
     uint32_t *ind = g->ind.contents;
     for (int pj = 0; pj < 3; pj++)
         ind[3 * pj] = g->gemm && T > 1 ? (m->L[l].ex[pj].out + 63) / 64 : (m->L[l].ex[pj].out + 7) / 8,
         ind[3 * pj + 1] = nu, ind[3 * pj + 2] = (mx + T - 1) / T;
-    double t0 = q4_now_s();
     const Q4Layer *L = &m->L[l];
+    // Slots. Without the pool, segment k is slot k. With it, resident experts are used in place and
+    // each miss takes the least recently used slot not pinned by this layer.
+    int miss_[E], *miss = miss_, nm = 0;
+    if (g->pool_n) {
+        const unsigned stamp = ++g->pool_stamp;
+        for (int k = 0; k < nu; k++) {
+            const int s = g->pool_slot[l * E + used[k]];
+            if (s < 0) {
+                miss[nm++] = k;
+                continue;
+            }
+            g->pool_pin[s] = stamp, seg[3 * k + 2] = s;
+            if (S == 1) q4g_pool_front(g, s);
+        }
+        for (int j = 0; j < nm; j++) {
+            const int k = miss[j], x = l * E + used[k];
+            int s = g->pool_tail;
+            while (s >= 0 && g->pool_pin[s] == stamp) s = g->pool_prev[s];
+            if (s < 0) q4_die("expert pool: no free slot");
+            if (g->pool_ex[s] >= 0) g->pool_slot[g->pool_ex[s]] = -1;
+            g->pool_ex[s] = x, g->pool_slot[x] = s, g->pool_pin[s] = stamp, seg[3 * k + 2] = s;
+            if (S == 1) q4g_pool_front(g, s);
+        }
+        g->pool_hit_bytes += (uint64_t)(nu - nm) * L->expert_bytes;
+    } else
+        for (int k = 0; k < nu; k++) miss[nm++] = k;
+    double t0 = q4_now_s();
     uint8_t *Sb = g->staging.contents;
-    dispatch_apply((size_t)nu * 3, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-        const int k = (int)i / 3, pj = (int)i % 3, e = used[k];
+    q4g_par((size_t)nm * 3, ^(size_t i) {
+        const int k = miss[i / 3], pj = (int)i % 3, e = used[k];
         const Q4ExpertProj *x = &L->ex[pj];
-        uint8_t *slot = Sb + (size_t)k * g->slot;
+        uint8_t *slot = Sb + (size_t)seg[3 * k + 2] * g->slot;
         const double r0 = q4_now_s();
-        q4g_fetch(g, x->file, slot + g->ex_off[pj][0], x->w_stride, x->w_off + (uint64_t)e * x->w_stride);
-        q4g_fetch(g, x->file, slot + g->ex_off[pj][1], x->s_stride, x->s_off + (uint64_t)e * x->s_stride);
-        q4g_fetch(g, x->file, slot + g->ex_off[pj][2], x->b_stride, x->b_off + (uint64_t)e * x->b_stride);
+        if (q4g_fetch(g, x->file, slot + g->ex_off[pj][0], x->w_stride, x->w_off + (uint64_t)e * x->w_stride) ||
+            q4g_fetch(g, x->file, slot + g->ex_off[pj][1], x->s_stride, x->s_off + (uint64_t)e * x->s_stride) ||
+            q4g_fetch(g, x->file, slot + g->ex_off[pj][2], x->b_stride, x->b_off + (uint64_t)e * x->b_stride))
+            return;
         const double us = (q4_now_s() - r0) * 1e6;
         int bkt = 0;
         while (bkt < 23 && us >= (double)(2u << bkt)) bkt++;
@@ -676,10 +939,21 @@ static int q4g_route_and_read(Q4GPU *g, int l, int pos0, int S) {
             if (memcmp(slot + g->ex_off[pj][0], map + x->w_off + (uint64_t)e * x->w_stride, x->w_stride) ||
                 memcmp(slot + g->ex_off[pj][1], map + x->s_off + (uint64_t)e * x->s_stride, x->s_stride) ||
                 memcmp(slot + g->ex_off[pj][2], map + x->b_off + (uint64_t)e * x->b_stride, x->b_stride))
-                q4_die("expert read mismatch: layer %d expert %d part %d", l, e, pj);
+                q4g_io_fail(g, "expert read mismatch: layer %d expert %d part %d", l, e, pj);
         }
     });
     g->t_io += q4_now_s() - t0;
+    if (__atomic_load_n(&g->io_err, __ATOMIC_ACQUIRE)) {  // unmap the slots that were being filled, then die
+        for (int j = 0; j < nm && g->pool_n; j++) {
+            const int s = seg[3 * miss[j] + 2];
+            if (g->pool_ex[s] >= 0) g->pool_slot[g->pool_ex[s]] = -1;
+            g->pool_ex[s] = -1;
+        }
+        char msg[sizeof g->io_err_msg];
+        memcpy(msg, g->io_err_msg, sizeof msg);
+        g->io_err = 0;
+        q4_die("%s", msg);
+    }
     g->io_bytes += (uint64_t)nu * L->expert_bytes;
     return nu;
 }
@@ -837,6 +1111,20 @@ static void q4g_handoff(Q4GPU *g, int l, int pos0, int S, Q4Dump *D, const int *
         }
     }
     q4g_route_and_read(g, l, pos0, S);
+    if (g->pred_f) {
+        const int E = c->n_experts;
+        if (l == 0)
+            for (int t = 0; t < S; t++)
+                for (int k = 0; k < Q4G_PRED_N; k++) g->pred[((size_t)t * NL) * Q4G_PRED_N + k] = -1;
+        if (l + 1 < NL)
+            dispatch_apply(S, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+                const float *lg = (const float *)g->rlp.contents + t * E;
+                Q4Score sc[E];
+                for (int x = 0; x < E; x++) sc[x] = (Q4Score){lg[x], x};
+                qsort(sc, E, sizeof(Q4Score), q4_score_cmp);
+                for (int k = 0; k < Q4G_PRED_N; k++) g->pred[((size_t)t * NL + l + 1) * Q4G_PRED_N + k] = sc[k].n;
+            });
+    }
     if (D && D->router)
         for (int t = 0; t < S; t++)
             if (pos0 + t < D->S)
@@ -858,6 +1146,7 @@ static void q4g_forward(Q4GPU *g, const int *ids, int S, Q4Dump *D, int TOPK, in
     g->ex_tt = g->ex_tt_force ? g->ex_tt_force : 16;  // 32 measured no faster, even at chunk 2048
     if (pos0 + S > g->cap) q4_die("context full (%d)", g->cap);
     const int dumping = D && D->dir;
+    if (dumping && !g->hin) g->hin = q4g_buf(g, (size_t)g->smax * hcd * 4);  // only dumps read it
     double tc = q4_now_s();
     float *h = g->h.contents;
     for (int t = 0; t < S; t++) {
@@ -888,7 +1177,7 @@ static void q4g_forward(Q4GPU *g, const int *ids, int S, Q4Dump *D, int TOPK, in
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     for (int l = 0; l < NL; l++) {
         Q4GL *G = &g->L[l];
-        if (dumping) q4g_copy_rows(e, g, g->h, 0, hcd, g->hin, 0, hcd, hcd, S);
+        if (dumping) q4g_copy_rows(e, g, g->h, 0, hcd, g->hin, 0, hcd, hcd, S);  // hin: allocated below
         if (l == c->ple_layer) q4g_engram_enc(e, g, S), q4g_cut(g, &cb, &e, 0);
         q4g_hc_enc(e, g, &G->hca, S, g->xa, g->ia);
         q4g_cut(g, &cb, &e, 1);
@@ -902,6 +1191,11 @@ static void q4g_forward(Q4GPU *g, const int *ids, int S, Q4Dump *D, int TOPK, in
         uint rd[2] = {(uint)c->n_experts, (uint)d};
         [e setBytes:rd length:sizeof rd atIndex:3];
         q4g_groups(e, (c->n_experts + 7) / 8, S, 256);
+        if (g->pred_f && l + 1 < NL) {  // measurement: next layer's router on this layer's MoE input
+            q4g_bind(e, g->L[l + 1].router.b, g->L[l + 1].router.off, 0), q4g_bind(e, g->xm, 0, 1), q4g_bind(e, g->rlp, 0, 2);
+            [e setBytes:rd length:sizeof rd atIndex:3];
+            q4g_groups(e, (c->n_experts + 7) / 8, S, 256);
+        }
         // (Running the shared expert between the signal and the wait, to overlap the CPU's reads, made
         // decode slower: 18 vs 25 tok/s. It runs after the wait.)
         if (g->profile) {
@@ -928,6 +1222,7 @@ static void q4g_forward(Q4GPU *g, const int *ids, int S, Q4Dump *D, int TOPK, in
     [e endEncoding];
     g->t_cpu += q4_now_s() - tc;
     [cb commit];
+    g->cb_live = (__bridge_retained void *)cb;  // for q4g_release, if a hand-off dies
     // Serve the hand-offs.
     for (int l = 0; l < NL && !g->profile; l++) {
         q4g_spin(g, cb, base + 2 * l + 1);
@@ -935,6 +1230,7 @@ static void q4g_forward(Q4GPU *g, const int *ids, int S, Q4Dump *D, int TOPK, in
         g->ev.signaledValue = base + 2 * l + 2;
     }
     q4g_wait(g, cb);
+    if (g->cb_live) CFRelease(g->cb_live), g->cb_live = NULL;
     if (g->profile) g->prof_t[8] += cb.GPUEndTime - cb.GPUStartTime, g->prof_n[8]++;
     if (dumping) {
         q4g_dump(D, NL - 1, "moe_out", g->ym, S, d, pos0);
@@ -968,6 +1264,7 @@ static void q4g_forward(Q4GPU *g, const int *ids, int S, Q4Dump *D, int TOPK, in
         }
         g->t_cpu += q4_now_s() - tc;
     }
+    if (g->pred_f) fwrite(g->pred, sizeof(int), (size_t)S * NL * Q4G_PRED_N, g->pred_f), fflush(g->pred_f);
     g->pos += S;
 }
 

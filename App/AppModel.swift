@@ -75,7 +75,9 @@ final class AppModel {
     }
 
     /// Engine settings, with launch-argument overrides for testing, e.g.
-    /// `-contextLength 8192 -prefillChunk 512 -keepWarm YES -promptCache NO -profile YES`
+    /// `-contextLength 8192 -prefillChunk 512 -keepWarm YES -promptCache NO -profile YES -expertPoolMB 2000
+    /// -ioThreads 16 -kvHalf YES -benchMatmul YES` (`-expertPoolMB 0` turns the pool off;
+    /// `auto`, the default, is all the memory left after loading, less 1 GB)
     /// (after the bundle id in `xcrun devicectl device process launch`). They last for that launch.
     private static func makeEngineConfig(modelDirectory: URL) -> EngineConfig {
         var config = EngineConfig(modelDirectory: modelDirectory)
@@ -87,6 +89,12 @@ final class AppModel {
         if has("promptCache") { config.promptCaching = defaults.bool(forKey: "promptCache") }
         if has("preadOnly") { config.preadOnly = defaults.bool(forKey: "preadOnly") }
         if has("profile") { config.profile = defaults.bool(forKey: "profile") }
+        // `auto`: all memory left after loading, less 1 GB. (A negative number can't be passed: the argument
+        // parser reads a value starting with "-" as the next key.)
+        if let pool = defaults.string(forKey: "expertPoolMB") { config.expertPoolMB = pool == "auto" ? -1000 : Int(pool) ?? 0 }
+        if has("ioThreads") { config.ioThreads = defaults.integer(forKey: "ioThreads") }
+        if has("kvHalf") { config.kvHalf = defaults.bool(forKey: "kvHalf") }
+        if has("benchMatmul") { config.benchMatmul = defaults.bool(forKey: "benchMatmul") }
         return config
     }
 

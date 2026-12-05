@@ -6,9 +6,11 @@
 #include "Engine/qwen4_gpu.h"
 #include "Engine/qwen4_tokenizer.h"
 #include "Engine/qwen4_chat.h"
+#include "Engine/mm_tensor_bench.h"
 #include <time.h>
 
 enum { Q4E_TOPK = 64, Q4E_IM_END = 248046, Q4E_EOT = 248044, Q4E_IM_START = 248045 };
+enum { Q4E_SNAPS = 3, Q4E_SNAP_PREAMBLE = 2, Q4E_PREAMBLE_MIN = 64 };  // preamble snapshot only past 64 tokens
 
 struct Q4Engine {
     Q4Model *m;
@@ -17,13 +19,20 @@ struct Q4Engine {
     int keep_warm;
     volatile int cancel;
     char device[128];
-    // Prompt cache: the recurrent state after snap_ids (QSA caches are indexed by position, so
-    // rewinding them is just resetting g->pos).
-    int32_t *snap_ids;
-    int snap_n, snap_valid;
-    uint8_t *snap_buf;
+    // Prompt cache: snapshots of the recurrent state after snap[i].ids (QSA caches are indexed by
+    // position, so rewinding them is just resetting g->pos). Snapshot 0 is taken at the end of the
+    // prompt (before the generation prompt), snapshot 1 after the last generated token, so a next
+    // request that repeats the previous answer exactly (an agent's tool call, say) skips re-reading it.
+    // Snapshot 2 is taken at the end of the first message (system prompt and tool definitions), so a
+    // new conversation with the same preamble starts from there.
+    struct {
+        int32_t *ids;
+        int n, valid;
+        uint8_t *buf;
+        Q4State cpu;
+    } snap[Q4E_SNAPS];
     size_t snap_size;
-    Q4State snap_cpu;
+    int32_t *gen_ids;  // tokens fed during decode, for snapshot 1
     // Penalty bookkeeping, by token id.
     uint16_t *counts;
     uint8_t *seen;
@@ -48,10 +57,10 @@ static size_t q4e_state_bytes(Q4GPU *g) {
     return n;
 }
 
-static void q4e_state_copy(Q4Engine *e, int save) {
+static void q4e_state_copy(Q4Engine *e, int which, int save) {
     Q4GPU *g = e->g;
     const Q4Config *c = &g->m->c;
-    uint8_t *p = e->snap_buf;
+    uint8_t *p = e->snap[which].buf;
 #define CP(buf)                                                         \
     do {                                                                \
         if (save) memcpy(p, (buf).contents, (buf).length);              \
@@ -65,8 +74,8 @@ static void q4e_state_copy(Q4Engine *e, int save) {
         }
     CP(g->pstate);
 #undef CP
-    if (save) e->snap_cpu = g->cpu;
-    else g->cpu = e->snap_cpu;
+    if (save) e->snap[which].cpu = g->cpu;
+    else g->cpu = e->snap[which].cpu;
 }
 
 Q4Engine *q4e_load(const Q4EngineOptions *o, char *err, size_t errlen) {
@@ -89,6 +98,8 @@ Q4Engine *q4e_load(const Q4EngineOptions *o, char *err, size_t errlen) {
     @autoreleasepool {
         char path[2048];
         q4_map_whole_files = !o->map_tensors_only;
+        q4g_pool_mb = o->expert_pool_mb, q4g_io_threads = o->io_threads, q4g_kv_half = o->kv_half;
+        q4g_snapshots = Q4E_SNAPS;  // allocated below; the automatic pool leaves room for them
         snprintf(path, sizeof path, "%s/tokenizer.json", o->model_dir);
         if (q4_bpe_load(&e->tok, path, q4_die_msg, sizeof q4_die_msg) != 0) q4_die("%s", q4_die_msg);
         e->m = q4_alloc(sizeof(Q4Model));
@@ -100,8 +111,11 @@ Q4Engine *q4e_load(const Q4EngineOptions *o, char *err, size_t errlen) {
         e->g->profile = o->profile;
         snprintf(e->device, sizeof e->device, "%s", e->g->dev.name.UTF8String);
         e->snap_size = q4e_state_bytes(e->g);
-        e->snap_buf = q4_alloc(e->snap_size);
-        e->snap_ids = q4_alloc((size_t)o->context * sizeof(int32_t));
+        for (int i = 0; i < Q4E_SNAPS; i++) {
+            e->snap[i].buf = q4_alloc(e->snap_size);
+            e->snap[i].ids = q4_alloc((size_t)o->context * sizeof(int32_t));
+        }
+        e->gen_ids = q4_alloc((size_t)o->context * sizeof(int32_t));
         e->counts = q4_alloc((size_t)e->m->c.vocab * sizeof(uint16_t));
         e->seen = q4_alloc((size_t)e->m->c.vocab);
     }
@@ -114,7 +128,23 @@ const char *q4e_device_name(const Q4Engine *e) { return e->device; }
 uint64_t q4e_gpu_allocated_bytes(const Q4Engine *e) { return e->g->dev.currentAllocatedSize; }
 int32_t q4e_im_start_id(const Q4Engine *e) { (void)e; return Q4E_IM_START; }
 void q4e_cancel(Q4Engine *e) { e->cancel = 1; }
-void q4e_clear_cache(Q4Engine *e) { e->snap_valid = 0; }
+void q4e_bench_matmul(const char *shader_path) {
+    static char report[16384];
+    q4b_bench_matmul(shader_path, report, sizeof report);
+    fputs(report, stderr);
+}
+
+void q4e_clear_cache(Q4Engine *e) {
+    for (int i = 0; i < Q4E_SNAPS; i++) e->snap[i].valid = 0;
+}
+
+// Saves the current state as snapshot `which`, taken after ids[0, n).
+static void q4e_snap_save(Q4Engine *e, int which, const int32_t *ids, int n) {
+    q4e_state_copy(e, which, 1);
+    memcpy(e->snap[which].ids, ids, (size_t)n * 4);
+    e->snap[which].n = n;
+    e->snap[which].valid = 1;
+}
 
 int q4e_encode_chat(Q4Engine *e, const char *chat_json, int32_t *out, int max, char *err, size_t errlen) {
     @autoreleasepool {
@@ -241,6 +271,26 @@ static void q4e_stats(Q4GPU *g, const char *what, int tokens) {
             fprintf(stderr, "[engine]   expert bytes: %.1f%% copied from resident pages, %.1f%% read with pread (%.1f MB per token)\n",
                     100.0 * g->io_hit / (g->io_hit + g->io_miss), 100.0 * g->io_miss / (g->io_hit + g->io_miss),
                     g->io_miss / 1e6 / tokens);
+        {  // mapped weights still resident (under memory pressure iOS can drop these clean pages)
+            const Q4Store *st = &g->m->st;
+            uint64_t res = 0, tot = 0;
+            for (int i = 0; i < st->nreg; i++) {
+                const uintptr_t a = (uintptr_t)st->reg[i].base & ~(uintptr_t)(q4g_page - 1);
+                const size_t len = ((uintptr_t)st->reg[i].base + st->reg[i].len - a + q4g_page - 1) & ~(q4g_page - 1);
+                const size_t np = len / q4g_page;
+                char *vec = malloc(np);
+                if (vec && !mincore((void *)a, len, vec))
+                    for (size_t j = 0; j < np; j++) res += (vec[j] & MINCORE_INCORE) ? q4g_page : 0;
+                tot += len;
+                free(vec);
+            }
+            if (tot)
+                fprintf(stderr, "[engine]   mapped weights resident: %.1f%% of %.2f GB\n", 100.0 * res / tot, tot / 1e9);
+        }
+        if (g->pool_n)
+            fprintf(stderr, "[engine]   expert pool (%d experts, %.0f MB): %.1f%% of expert bytes used in place, %s\n", g->pool_n,
+                    g->pool_n * (double)g->slot / 1e6, 100.0 * g->pool_hit_bytes / fmax(1, g->io_bytes),
+                    q4g_pool_nocache ? "misses read uncached" : "misses read through the page cache");
         uint64_t nr = 0;
         for (int i = 0; i < 24; i++) nr += g->lat_hist[i];
         if (nr) {
@@ -258,7 +308,7 @@ static void q4e_stats(Q4GPU *g, const char *what, int tokens) {
             fprintf(stderr, "\n");
         }
     }
-    g->io_hit = g->io_miss = 0;
+    g->io_hit = g->io_miss = 0, g->pool_hit_bytes = 0;
     memset(g->lat_hist, 0, sizeof g->lat_hist);
     memset(g->prof_t, 0, sizeof g->prof_t), memset(g->prof_n, 0, sizeof g->prof_n);
     g->t_gpu = g->t_busy = g->t_io = g->t_cpu = 0, g->n_cb = 0, g->io_bytes = 0;
@@ -293,7 +343,9 @@ int q4e_generate(Q4Engine *e, const int32_t *ids, int n, int split, const Q4Samp
     jmp_buf jb;
     if (setjmp(jb)) {
         q4_die_jmp = NULL;
-        e->snap_valid = 0;
+        q4g_release(g);     // a chunk's command buffer may be waiting on a hand-off that never came
+        q4g_pool_clear(g);  // a pooled slot may hold a partial read
+        q4e_clear_cache(e);
         if (e->keep_warm) q4g_keep_warm_stop(g);
         q4e_err(err, errlen, q4_die_msg);
         return -1;
@@ -303,26 +355,40 @@ int q4e_generate(Q4Engine *e, const int32_t *ids, int n, int split, const Q4Samp
     q4e_stats(g, NULL, 0);
     const double t0 = q4e_now();
 
-    // Prompt cache: restore the snapshot if this prompt extends it, else start over.
-    int start = 0;
-    if (s->use_cache && e->snap_valid && e->snap_n <= split && !memcmp(ids, e->snap_ids, (size_t)e->snap_n * 4)) {
-        q4e_state_copy(e, 0);
-        g->pos = e->snap_n;
-        start = e->snap_n;
+    // Prompt cache: restore the longest snapshot this prompt extends, else start over.
+    int start = 0, from = -1;
+    int match[Q4E_SNAPS] = {0};
+    for (int i = 0; i < Q4E_SNAPS && s->use_cache; i++) {
+        match[i] = e->snap[i].valid && e->snap[i].n <= split && !memcmp(ids, e->snap[i].ids, (size_t)e->snap[i].n * 4);
+        if (match[i] && e->snap[i].n > start) start = e->snap[i].n, from = i;
+    }
+    if (from >= 0) {
+        q4e_state_copy(e, from, 0);
+        g->pos = start;
     } else {
         q4g_reset(g);
     }
-    e->snap_valid = 0;
+    // Prefill and decode overwrite the QSA caches from `start` on. A snapshot stays usable only if this
+    // prompt extends it and it ends by `start`, so the cache positions before it are left as they were.
+    for (int i = 0; i < Q4E_SNAPS; i++) e->snap[i].valid = match[i] && e->snap[i].n <= start;
     st.cached_tokens = start;
+    // The preamble: up to and including the first <|im_end|>, if long enough to be worth a snapshot and
+    // followed by another whole message (a first turn with only a user message gains nothing from it).
+    int pre = 0, ends = 0;
+    for (int i = 0; i < split && ends < 2; i++)
+        if (ids[i] == Q4E_IM_END && ++ends == 1) pre = i + 1;
+    if (ends < 2) pre = 0;
+    const int snap_pre = s->use_cache && pre > start && pre < split && pre >= Q4E_PREAMBLE_MIN;
     int ti[Q4E_TOPK];
     float tv[Q4E_TOPK], tl;
-    int cancelled = q4e_feed(e, ids + start, split - start, NULL, NULL, NULL);
-    if (!cancelled && s->use_cache && split > 0) {
-        q4e_state_copy(e, 1);
-        memcpy(e->snap_ids, ids, (size_t)split * 4);
-        e->snap_n = split;
-        e->snap_valid = 1;
+    int cancelled = 0, at = start;
+    if (snap_pre) {
+        cancelled = q4e_feed(e, ids + at, pre - at, NULL, NULL, NULL);
+        if (!cancelled) q4e_snap_save(e, Q4E_SNAP_PREAMBLE, ids, pre);
+        at = pre;
     }
+    if (!cancelled) cancelled = q4e_feed(e, ids + at, split - at, NULL, NULL, NULL);
+    if (!cancelled && s->use_cache && split > 0) q4e_snap_save(e, 0, ids, split);
     if (!cancelled) cancelled = q4e_feed(e, ids + split, n - split, ti, tv, &tl);
     st.prompt_seconds = q4e_now() - t0;
     q4e_stats(g, "prefill", n - start);
@@ -354,8 +420,13 @@ int q4e_generate(Q4Engine *e, const int32_t *ids, int n, int split, const Q4Samp
                 @autoreleasepool {
                     q4g_forward(g, &one, 1, NULL, Q4E_TOPK, ti, tv, &tl, 1);
                 }
-                decode_steps++;
+                e->gen_ids[decode_steps++] = next;
             }
+        }
+        if (s->use_cache && st.finish != Q4_FINISH_CANCELLED && g->pos == n + decode_steps) {
+            memmove(e->gen_ids + n, e->gen_ids, (size_t)decode_steps * 4);  // after the last token fed:
+            memcpy(e->gen_ids, ids, (size_t)n * 4);                         // prompt + answer so far
+            q4e_snap_save(e, 1, e->gen_ids, n + decode_steps);
         }
     }
     st.generation_seconds = q4e_now() - tg;

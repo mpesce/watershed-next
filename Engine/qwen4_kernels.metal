@@ -17,8 +17,9 @@ inline float silu(float x) { return x / (1.0f + exp(-x)); }
 //
 // Dense:     grid (ceil(out / 8), ceil(n_tok / T)); X row t at t * x_stride, Y row t at t * y_stride.
 // Segmented: grid (ceil(out / 8), n_seg, max tiles); segment e (an expert slot in the staging
-//            buffer: W + e * w_stride bytes, scales/biases + e * sb_stride) covers idx[off .. off + n)
-//            from seg[2e], seg[2e + 1]; entry id reads X row id / in_div and writes Y row id.
+//            buffer) covers idx[off .. off + n) from seg[3e], seg[3e + 1]; its weights are in staging slot
+//            seg[3e + 2] (W + slot * w_stride bytes, scales/biases + slot * sb_stride); entry id reads X
+//            row id / in_div and writes Y row id.
 
 struct MMArgs {
     uint out_dim, in_dim, n_tok;
@@ -63,8 +64,8 @@ kernel void mm_q(device const uchar *W [[buffer(0)]], device const ushort *S [[b
     const uint units = a.in_dim / 8, ng = a.in_dim / 64;
     uint t0, nt, base = 0, e = 0;
     if (a.segmented) {
-        e = tg.y;
-        const uint off = seg[2 * e], n = seg[2 * e + 1];
+        const uint sgi = tg.y, off = seg[3 * sgi], n = seg[3 * sgi + 1];
+        e = seg[3 * sgi + 2];  // staging slot
         t0 = tg.z * T;
         if (t0 >= n) return;
         nt = min(uint(T), n - t0);
@@ -137,8 +138,8 @@ kernel void mm_g(device const uchar *W [[buffer(0)]], device const ushort *S [[b
     const uint row0 = tg.x * R;
     uint t0, nt, base = 0, e = 0;
     if (a.segmented) {
-        e = tg.y;
-        const uint off = seg[2 * e], n = seg[2 * e + 1];
+        const uint sgi = tg.y, off = seg[3 * sgi], n = seg[3 * sgi + 1];
+        e = seg[3 * sgi + 2];  // staging slot
         t0 = tg.z * TT;
         if (t0 >= n) return;
         nt = min(uint(TT), n - t0);
@@ -310,6 +311,12 @@ kernel void copy_rows(device const float *src [[buffer(0)]], device float *dst [
     if (gid.x < a.x) dst[(ulong)gid.y * a.z + gid.x] = src[(ulong)gid.y * a.y + gid.x];
 }
 
+// The same into a float16 destination (float16 V caches).
+kernel void copy_rows_h(device const float *src [[buffer(0)]], device half *dst [[buffer(1)]],
+                        constant uint3 &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < a.x) dst[(ulong)gid.y * a.z + gid.x] = half(src[(ulong)gid.y * a.y + gid.x]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Gated DeltaNet
 
@@ -434,8 +441,9 @@ struct RopeArgs {
     float eps;
 };
 
-kernel void norm_rope_heads(device const float *in [[buffer(0)]], device const float *w [[buffer(1)]],
-                            device float *out [[buffer(2)]], constant RopeArgs &a [[buffer(3)]],
+template <typename TO>
+kernel void norm_rope_heads_t(device const float *in [[buffer(0)]], device const float *w [[buffer(1)]],
+                            device TO *out [[buffer(2)]], constant RopeArgs &a [[buffer(3)]],
                             device const float *cs [[buffer(4)]],
                             uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -448,7 +456,7 @@ kernel void norm_rope_heads(device const float *in [[buffer(0)]], device const f
     const float r = rsqrt(ss / a.D + a.eps);
     for (uint j = tid; j < a.D; j += 256) nrm[j] = x[j] * r * w[j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float *o = out + (ulong)g.y * a.out_tok + (ulong)g.x * a.out_stride;
+    device TO *o = out + (ulong)g.y * a.out_tok + (ulong)g.x * a.out_stride;
     const uint half_rd = a.rd / 2;
     device const float *t = cs + (ulong)(a.pos0 + g.y) * a.rd;
     for (uint j = tid; j < a.D; j += 256) {
@@ -456,12 +464,17 @@ kernel void norm_rope_heads(device const float *in [[buffer(0)]], device const f
             const uint i = j < half_rd ? j : j - half_rd;
             const float c = t[i], s = t[half_rd + i];
             const float x1 = nrm[i], x2 = nrm[i + half_rd];
-            o[j] = j < half_rd ? x1 * c - x2 * s : x1 * s + x2 * c;
+            o[j] = TO(j < half_rd ? x1 * c - x2 * s : x1 * s + x2 * c);
         } else {
-            o[j] = nrm[j];
+            o[j] = TO(nrm[j]);
         }
     }
 }
+// float: queries, index keys and float32 K caches; half: float16 K caches.
+template [[host_name("norm_rope_heads")]] kernel void norm_rope_heads_t<float>(
+    device const float *, device const float *, device float *, constant RopeArgs &, device const float *, uint2, uint, uint, uint);
+template [[host_name("norm_rope_heads_h")]] kernel void norm_rope_heads_t<half>(
+    device const float *, device const float *, device half *, constant RopeArgs &, device const float *, uint2, uint, uint, uint);
 
 // Block n0 + x completes: key = RoPE(k_layernorm(mean of its R raw keys)) at position n * R.
 // Uses D, in_stride = R, out_stride = n0, rd, eps of RopeArgs.
@@ -525,25 +538,14 @@ kernel void qsa_scores(device const float *iq [[buffer(0)]], device const float 
     score[(ulong)t * a.sc_stride + n] = s * (1.0f / sqrt(float(D)));
 }
 
-// Top-KB blocks per query with nc > KB (nc <= 4096): bitonic sort by (score desc, index asc) in
-// threadgroup memory, then the KB winners sorted by index ascending into sel[t]. Grid (1, S), 1024 threads.
+// Top-KB blocks per query with nc > KB: bitonic sort by (score desc, index asc) in threadgroup memory,
+// then the KB winners sorted by index ascending into sel[t]. Grid (1, S), 1024 threads.
+// nc <= 4096: one sort of all scores. Beyond that (contexts over 16K tokens), a tournament: keep the KB
+// best, refill the other 4096 - KB places with the next scores, sort again. The KB best of a union are
+// the KB best of (the KB best so far + the new scores), so the result is exactly the same selection.
 inline bool before(float sa, int ia, float sb, int ib) { return sa > sb || (sa == sb && ia < ib); }
 
-kernel void qsa_topk(device const float *score [[buffer(0)]], device int *sel [[buffer(1)]],
-                     constant QsaArgs &a [[buffer(2)]],
-                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float ks[4096];
-    threadgroup int ki[4096];
-    const uint t = tg.y, nc = (a.pos0 + t + 1) / a.R, K = a.KB;
-    if (nc <= K) return;
-    device const float *sc = score + (ulong)t * a.sc_stride;
-    uint N = 1;
-    while (N < nc) N <<= 1;
-    for (uint i = tid; i < N; i += 1024) {
-        ks[i] = i < nc ? sc[i] : -INFINITY;
-        ki[i] = i < nc ? int(i) : 0x7fffffff;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+inline void qsa_bitonic(threadgroup float *ks, threadgroup int *ki, uint N, uint tid) {
     for (uint size = 2; size <= N; size <<= 1)
         for (uint stride = size >> 1; stride > 0; stride >>= 1) {
             for (uint i = tid; i < N; i += 1024) {
@@ -559,6 +561,33 @@ kernel void qsa_topk(device const float *score [[buffer(0)]], device int *sel [[
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+}
+
+kernel void qsa_topk(device const float *score [[buffer(0)]], device int *sel [[buffer(1)]],
+                     constant QsaArgs &a [[buffer(2)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float ks[4096];
+    threadgroup int ki[4096];
+    const uint t = tg.y, nc = (a.pos0 + t + 1) / a.R, K = a.KB;
+    if (nc <= K) return;
+    device const float *sc = score + (ulong)t * a.sc_stride;
+    uint N = 1;
+    while (N < nc && N < 4096) N <<= 1;
+    for (uint i = tid; i < N; i += 1024) {
+        ks[i] = i < nc ? sc[i] : -INFINITY;
+        ki[i] = i < nc ? int(i) : 0x7fffffff;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_bitonic(ks, ki, N, tid);
+    for (uint next = 4096; next < nc; next += 4096 - K) {  // only when nc > 4096 (then N = 4096)
+        for (uint i = K + tid; i < 4096; i += 1024) {
+            const uint n = next + i - K;
+            ks[i] = n < nc ? sc[n] : -INFINITY;
+            ki[i] = n < nc ? int(n) : 0x7fffffff;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qsa_bitonic(ks, ki, 4096, tid);
+    }
     for (uint size = 2; size <= K; size <<= 1)  // K is a power of two
         for (uint stride = size >> 1; stride > 0; stride >>= 1) {
             for (uint i = tid; i < K; i += 1024) {
@@ -579,8 +608,10 @@ kernel void qsa_topk(device const float *score [[buffer(0)]], device int *sel [[
 // Grid (H, S), 256 threads. np <= KB*R + R - 1.
 #define QSA_MAX_NP 2304
 
-kernel void qsa_attn(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
-                     device const float *vc [[buffer(2)]], device const int *sel [[buffer(3)]],
+// KT, KT4: the K / V cache's element and 4-vector types (float or half); arithmetic stays float.
+template <typename KT, typename KT4>
+kernel void qsa_attn_t(device const float *q [[buffer(0)]], device const KT *kc [[buffer(1)]],
+                     device const KT *vc [[buffer(2)]], device const int *sel [[buffer(3)]],
                      device const float *qraw [[buffer(4)]], device float *out [[buffer(5)]],
                      constant QsaArgs &a [[buffer(6)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -597,9 +628,9 @@ kernel void qsa_attn(device const float *q [[buffer(0)]], device const float *kc
     device const float4 *qv = (device const float4 *)(q + ((ulong)t * a.H + h) * D);
     float mx = -INFINITY;
     for (uint i = tid; i < np; i += 256) {
-        device const float4 *kv = (device const float4 *)(kc + (ulong)ps[i] * KVD + g * D);
+        device const KT4 *kv = (device const KT4 *)(kc + (ulong)ps[i] * KVD + g * D);
         float d = 0;
-        for (uint j = 0; j < D / 4; j++) d += dot(qv[j], kv[j]);
+        for (uint j = 0; j < D / 4; j++) d += dot(qv[j], float4(kv[j]));
         sc[i] = d * a.scale;
         mx = max(mx, sc[i]);
     }
@@ -618,18 +649,27 @@ kernel void qsa_attn(device const float *q [[buffer(0)]], device const float *kc
     device const float *gate = qraw + ((ulong)t * a.H + h) * 2 * D + D;  // q_proj rows: [h][q (D) | gate (D)]
     for (uint j = tid; j < D; j += 256) {
         float o = 0;
-        for (uint i = 0; i < np; i++) o += sc[i] * vc[(ulong)ps[i] * KVD + g * D + j];
+        for (uint i = 0; i < np; i++) o += sc[i] * float(vc[(ulong)ps[i] * KVD + g * D + j]);
         out[((ulong)t * a.H + h) * D + j] = (o / den) * sigm(gate[j]);
     }
 }
+
+template [[host_name("qsa_attn")]] kernel void qsa_attn_t<float, float4>(
+    device const float *, device const float *, device const float *, device const int *, device const float *, device float *,
+    constant QsaArgs &, uint2, uint, uint, uint);
+template [[host_name("qsa_attn_h")]] kernel void qsa_attn_t<half, half4>(
+    device const float *, device const half *, device const half *, device const int *, device const float *, device float *,
+    constant QsaArgs &, uint2, uint, uint, uint);
 
 // The same attention for the 8 query heads that share one KV head, in one threadgroup: each selected
 // key and value row is read from memory once for all 8 heads (qsa_attn reads it once per head).
 // Pass 1 finds each head's maximum score, pass 2 recomputes the scores tile by tile (256 keys), takes
 // exp(score - max) and accumulates the values. Per head, every sum is formed in the same order as in
 // qsa_attn, so the results are bitwise identical. Needs D = 256 and H / KV = 8. Grid (KV, S), 256 threads.
-kernel void qsa_attn_g(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
-                       device const float *vc [[buffer(2)]], device const int *sel [[buffer(3)]],
+// KT, KT4: the K / V cache's element and 4-vector types (float or half); arithmetic stays float.
+template <typename KT, typename KT4>
+kernel void qsa_attn_g_t(device const float *q [[buffer(0)]], device const KT *kc [[buffer(1)]],
+                       device const KT *vc [[buffer(2)]], device const int *sel [[buffer(3)]],
                        device const float *qraw [[buffer(4)]], device float *out [[buffer(5)]],
                        constant QsaArgs &a [[buffer(6)]],
                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -650,10 +690,10 @@ kernel void qsa_attn_g(device const float *q [[buffer(0)]], device const float *
     float mx[HG];
     for (uint h = 0; h < HG; h++) mx[h] = -INFINITY;
     for (uint i = tid; i < np; i += 256) {
-        device const float4 *kv = (device const float4 *)(kc + (ulong)ps[i] * KVD + g * DD);
+        device const KT4 *kv = (device const KT4 *)(kc + (ulong)ps[i] * KVD + g * DD);
         float d[HG] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (uint j = 0; j < DD / 4; j++) {
-            const float4 k4 = kv[j];
+            const float4 k4 = float4(kv[j]);
             for (uint h = 0; h < HG; h++) d[h] += dot(qs[h * (DD / 4) + j], k4);
         }
         for (uint h = 0; h < HG; h++) mx[h] = max(mx[h], d[h] * a.scale);
@@ -674,10 +714,10 @@ kernel void qsa_attn_g(device const float *q [[buffer(0)]], device const float *
     for (uint b0 = 0; b0 < np; b0 += TILE) {
         const uint i = b0 + tid;
         if (i < np) {
-            device const float4 *kv = (device const float4 *)(kc + (ulong)ps[i] * KVD + g * DD);
+            device const KT4 *kv = (device const KT4 *)(kc + (ulong)ps[i] * KVD + g * DD);
             float d[HG] = {0, 0, 0, 0, 0, 0, 0, 0};
             for (uint jj = 0; jj < DD / 4; jj++) {
-                const float4 k4 = kv[jj];
+                const float4 k4 = float4(kv[jj]);
                 for (uint h = 0; h < HG; h++) d[h] += dot(qs[h * (DD / 4) + jj], k4);
             }
             for (uint h = 0; h < HG; h++) {
@@ -689,7 +729,7 @@ kernel void qsa_attn_g(device const float *q [[buffer(0)]], device const float *
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint n = min(TILE, np - b0);
         for (uint k = 0; k < n; k++) {
-            const float v = vc[(ulong)ps[b0 + k] * KVD + g * DD + j];
+            const float v = float(vc[(ulong)ps[b0 + k] * KVD + g * DD + j]);
             for (uint h = 0; h < HG; h++) o[h] += sc[h * TILE + k] * v;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -708,6 +748,13 @@ kernel void qsa_attn_g(device const float *q [[buffer(0)]], device const float *
     }
 }
 
+template [[host_name("qsa_attn_g")]] kernel void qsa_attn_g_t<float, float4>(
+    device const float *, device const float *, device const float *, device const int *, device const float *, device float *,
+    constant QsaArgs &, uint2, uint, uint, uint);
+template [[host_name("qsa_attn_g_h")]] kernel void qsa_attn_g_t<half, half4>(
+    device const float *, device const half *, device const half *, device const int *, device const float *, device float *,
+    constant QsaArgs &, uint2, uint, uint, uint);
+
 // Decode-sized chunks (split-K, as in flash-decoding): the selected keys of one (KV head, token) are
 // cut into QSA_PARTS contiguous parts, one threadgroup each, so a single token still occupies
 // KV x QSA_PARTS threadgroups while every K / V row is read once for all 8 query heads. Each part
@@ -716,8 +763,10 @@ kernel void qsa_attn_g(device const float *q [[buffer(0)]], device const float *
 // Needs D = 256 and H / KV = 8. Grid (KV, S, QSA_PARTS), 256 threads.
 #define QSA_PARTS 8
 #define QSA_PART_MAX (QSA_MAX_NP / QSA_PARTS + 8)
-kernel void qsa_attn_part(device const float *q [[buffer(0)]], device const float *kc [[buffer(1)]],
-                          device const float *vc [[buffer(2)]], device const int *sel [[buffer(3)]],
+// KT, KT4: the K / V cache's element and 4-vector types (float or half); arithmetic stays float.
+template <typename KT, typename KT4>
+kernel void qsa_attn_part_t(device const float *q [[buffer(0)]], device const KT *kc [[buffer(1)]],
+                          device const KT *vc [[buffer(2)]], device const int *sel [[buffer(3)]],
                           device float *part [[buffer(4)]], constant QsaArgs &a [[buffer(5)]],
                           uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -741,10 +790,10 @@ kernel void qsa_attn_part(device const float *q [[buffer(0)]], device const floa
     float mx[HG];
     for (uint h = 0; h < HG; h++) mx[h] = -INFINITY;
     for (uint i = tid; i < n; i += 256) {
-        device const float4 *kv = (device const float4 *)(kc + (ulong)ps[i] * KVD + g * DD);
+        device const KT4 *kv = (device const KT4 *)(kc + (ulong)ps[i] * KVD + g * DD);
         float d[HG] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (uint j = 0; j < DD / 4; j++) {
-            const float4 k4 = kv[j];
+            const float4 k4 = float4(kv[j]);
             for (uint h = 0; h < HG; h++) d[h] += dot(qs[h * (DD / 4) + j], k4);
         }
         for (uint h = 0; h < HG; h++) {
@@ -773,7 +822,7 @@ kernel void qsa_attn_part(device const float *q [[buffer(0)]], device const floa
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint j = tid;
     for (uint k = 0; k < n; k++) {
-        const float v = vc[(ulong)ps[k] * KVD + g * DD + j];
+        const float v = float(vc[(ulong)ps[k] * KVD + g * DD + j]);
         for (uint h = 0; h < HG; h++) o[h] += sc[h * NPP + k] * v;
     }
     for (uint h = 0; h < HG; h++) {
@@ -791,6 +840,13 @@ kernel void qsa_attn_part(device const float *q [[buffer(0)]], device const floa
         }
     }
 }
+
+template [[host_name("qsa_attn_part")]] kernel void qsa_attn_part_t<float, float4>(
+    device const float *, device const float *, device const float *, device const int *, device float *, constant QsaArgs &,
+    uint3, uint, uint, uint);
+template [[host_name("qsa_attn_part_h")]] kernel void qsa_attn_part_t<half, half4>(
+    device const float *, device const half *, device const half *, device const int *, device float *, constant QsaArgs &,
+    uint3, uint, uint, uint);
 
 // Combines the parts: out = (sum_p o_p exp(m_p - M)) / (sum_p l_p exp(m_p - M)) * sigmoid(gate),
 // M = max_p m_p (empty parts have m = -inf, l = 0). Grid (H, S), 256 threads.

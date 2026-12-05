@@ -13,10 +13,11 @@ public struct EngineConfig: Sendable {
     public var modelDirectory: URL
     /// Name reported by /v1/models and echoed in responses.
     public var modelID = "qwen4-35b-a3b-4bit"
-    /// Positions per request (prompt + completion). The KV caches are allocated for it at load;
-    /// the engine's GPU path supports up to 16,384.
+    /// Positions per request (prompt + completion). The KV caches are allocated for it at load,
+    /// about 48 KB per position (28 KB with `kvHalf`). iPhone 18 Pro, 32K with kvHalf: 0.9 GB, leaving
+    /// a 3.0 GB expert pool.
     #if os(iOS)
-        public var contextLength = 8_192
+        public var contextLength = 32_768
     #else
         public var contextLength = 16_384
     #endif
@@ -46,6 +47,31 @@ public struct EngineConfig: Sendable {
     #endif
     /// Time each GPU component in its own command buffer and log the split (slower; diagnostics only).
     public var profile = false
+    /// Experts kept in memory across tokens and used in place, in MB: > 0 a fixed size; < 0 (iOS) all
+    /// the memory left after loading, less this much headroom; 0 off (every expert read every token,
+    /// leaving caching to the page cache). On iOS the default is all but 1 GB: on an iPhone 18 Pro it
+    /// raised decode from about 7 to about 10 tok/s (79% of expert bytes used in place at 8K context).
+    #if os(iOS)
+        public var expertPoolMB = -1_000
+    #else
+        public var expertPoolMB = 0
+    #endif
+    /// Threads for expert reads, i.e. reads in flight; 0 = one per CPU core.
+    #if os(iOS)
+        public var ioThreads = 16
+    #else
+        public var ioThreads = 0
+    #endif
+    /// QSA K / V caches in float16: half the context memory (about 28 KB a position instead of 48), at the
+    /// cost of exact agreement with the float32 reference. On by default on iOS, where the memory goes to
+    /// the expert pool; off on the Mac, which stays bit-exact with the reference.
+    #if os(iOS)
+        public var kvHalf = true
+    #else
+        public var kvHalf = false
+    #endif
+    /// Before loading, time Metal 4 tensor-op GEMMs against the engine's prefill GEMM (report on stderr).
+    public var benchMatmul = false
     /// The Metal kernels' source; nil = the copy bundled with this package.
     public var shaderURL: URL?
 
@@ -173,13 +199,16 @@ public actor InferenceEngine {
         let config = self.config
         let result: Result<EngineHandle, EngineError> = await withCheckedContinuation { cont in
             Self.queue.async {
+                if config.benchMatmul { q4e_bench_matmul(shader.path) }
                 var err = [CChar](repeating: 0, count: 512)
                 let ptr = config.modelDirectory.path.withCString { model in
                     shader.path.withCString { sh in
                         var o = Q4EngineOptions(
                             model_dir: model, shader_path: sh, context: Int32(config.contextLength),
                             chunk: Int32(config.prefillChunk), keep_warm: config.keepWarm ? 1 : 0,
-                            pread_only: config.preadOnly ? 1 : 0, map_tensors_only: config.mapTensorsOnly ? 1 : 0, profile: config.profile ? 1 : 0)
+                            pread_only: config.preadOnly ? 1 : 0, map_tensors_only: config.mapTensorsOnly ? 1 : 0, profile: config.profile ? 1 : 0,
+                            expert_pool_mb: Int32(config.expertPoolMB), io_threads: Int32(config.ioThreads),
+                            kv_half: config.kvHalf ? 1 : 0)
                         return q4e_load(&o, &err, err.count)
                     }
                 }

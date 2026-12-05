@@ -4,7 +4,9 @@ import WatershedNextCore
 // Mac harness: the same engine and HTTP server as the iOS app.
 //
 //   watershed-next-cli --model <dir> [--port 33335] [--context N] [--chunk N] [--keep-warm]
-//                      [--pread-only] [--no-prompt-cache] [--api-key KEY] [--shaders PATH]
+//                      [--pread-only] [--map-tensors] [--no-prompt-cache] [--expert-pool-mb N]
+//                      [--io-threads N] [--kv-half] [--bench-matmul] [--api-key KEY]
+//                      [--shaders PATH]
 //   watershed-next-cli --model <dir> --prompt "Hello" [--effort off|low|high|xhigh]
 //                      [--max-tokens N] [--temperature T] [--seed N]
 //
@@ -14,7 +16,9 @@ func usage() -> Never {
     print(
         """
         usage: watershed-next-cli --model <dir> [--port N] [--context N] [--chunk N] [--keep-warm]
-                                  [--pread-only] [--no-prompt-cache] [--api-key KEY] [--shaders PATH]
+                                  [--pread-only] [--map-tensors] [--no-prompt-cache] [--expert-pool-mb N]
+                                  [--io-threads N] [--kv-half] [--bench-matmul] [--api-key KEY]
+                                  [--shaders PATH]
                                   [--prompt TEXT | --prompt-file PATH] [--effort off|low|high|xhigh]
                                   [--max-tokens N] [--temperature T] [--seed N]
         """)
@@ -29,6 +33,10 @@ var keepWarm = false
 var preadOnly = false
 var mapTensors = false
 var promptCaching = true
+var expertPoolMB = 0
+var ioThreads = 0
+var kvHalf = false
+var benchMatmul = false
 var apiKey: String?
 var shaders: String?
 var prompt: String?
@@ -48,6 +56,10 @@ while let arg = args.next() {
     case "--pread-only": preadOnly = true
     case "--map-tensors": mapTensors = true
     case "--no-prompt-cache": promptCaching = false
+    case "--expert-pool-mb": expertPoolMB = Int(args.next() ?? "") ?? 0
+    case "--io-threads": ioThreads = Int(args.next() ?? "") ?? 0
+    case "--kv-half": kvHalf = true
+    case "--bench-matmul": benchMatmul = true
     case "--api-key": apiKey = args.next()
     case "--shaders": shaders = args.next()
     case "--prompt": prompt = args.next()
@@ -69,6 +81,10 @@ config.keepWarm = keepWarm
 config.preadOnly = preadOnly
 config.mapTensorsOnly = mapTensors
 config.promptCaching = promptCaching
+config.expertPoolMB = expertPoolMB
+config.ioThreads = ioThreads
+config.kvHalf = kvHalf
+config.benchMatmul = benchMatmul
 if let shaders { config.shaderURL = URL(fileURLWithPath: shaders) }
 let engine = InferenceEngine(config: config)
 

@@ -143,7 +143,11 @@ static void q4_gpu_stats(const char *what, int tokens) {
     if (g->io_hit + g->io_miss)
         fprintf(stderr, "  expert bytes: %.1f%% from resident pages (copied from the mapping), %.1f%% read with pread (%.1f MB per token)\n",
                 100.0 * g->io_hit / (g->io_hit + g->io_miss), 100.0 * g->io_miss / (g->io_hit + g->io_miss), g->io_miss / 1e6 / tokens);
-    g->io_hit = g->io_miss = 0;
+    if (g->pool_n)
+        fprintf(stderr, "  expert pool (%d experts, %.0f MB): %.1f%% of expert bytes used in place, %s\n", g->pool_n,
+                g->pool_n * (double)g->slot / 1e6, 100.0 * g->pool_hit_bytes / fmax(1, g->io_bytes),
+                q4g_pool_nocache ? "misses read uncached" : "misses read through the page cache");
+    g->io_hit = g->io_miss = 0, g->pool_hit_bytes = 0;
     uint64_t nr = 0;
     for (int i = 0; i < 24; i++) nr += g->lat_hist[i];
     if (nr) {

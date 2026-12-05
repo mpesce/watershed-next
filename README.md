@@ -1,8 +1,8 @@
 # watershed-next
 
-An OpenAI-compatible server for **Qwen4-35B-A3B** that runs on an Apple Silicon Mac or an iPhone, with a memory footprint of about 2.5 GB.
+An OpenAI-compatible server for **Qwen4-35B-A3B** that runs on an Apple Silicon Mac or an iPhone. On a Mac it needs about 2.5 GB of memory. On the iPhone it also fills most of the app's memory allowance with recently used experts, for about 10 tok/s from a cool start.
 
-The model is 34 GB at 4-bit. Each token uses only 8 of the 256 experts in each of the 40 layers. So the engine keeps the always-used weights mapped and reads the routed experts from flash as each token needs them, leaving caching to the operating system's page cache. The engine is written in C, Objective-C and Metal; the server and app are in Swift. Nothing runs in Python at inference time.
+The model is 34 GB at 4-bit. Each token uses only 8 of the 256 experts in each of the 40 layers. So the engine keeps the always-used weights mapped and reads the routed experts from flash as each token needs them. On the Mac it leaves caching to the operating system's page cache. On the iPhone it keeps recently used experts in a pool in the app's own memory. The engine is written in C, Objective-C and Metal; the server and app are in Swift. Nothing runs in Python at inference time.
 
 - **Mac:** a command-line server (`watershed-next-cli`).
 - **iPhone:** an app with a status screen and no chat UI. Put it on a local network and point any OpenAI client at it.
@@ -17,9 +17,11 @@ Decode speed is for 500 tokens after a short chat prompt (300 on the iPhone), 4-
 | --- | --- | --- | --- | --- |
 | M2 Max, 32 GB | 16.9 tok/s | 27.6 tok/s | 1.4 / 3.5 / 14.9 s | 2.2-2.5 GB |
 | M4 MacBook Air, 24 GB (other apps open) | 6.5-6.8 tok/s | 9.0-9.3 tok/s | 7.3 / 14.8 / 61.5 s | 2.2-2.5 GB |
-| iPhone 18 Pro, 12 GB | 4.1 tok/s (hot) | 7.7 tok/s (cool), 6.4 tok/s (hot) | 7,625 tokens in 91 s (hot) | 2.6 GB |
+| iPhone 18 Pro, 12 GB | not measured | 10.1 tok/s (cool start), 8.9 tok/s (second request) | 15,984 tokens in 173 s, 29,984 in 360 s | 5.4 GB |
 
-- **Context:** 8K on the iPhone and 16K on the Mac by default. On the iPhone, a 7,625-token prompt plus 500 generated tokens ran with 3.8 GB of headroom under the 6.4 GB app limit.
+- **Context:** 32K on the iPhone and 16K on the Mac by default. On the iPhone, a fact hidden in a 29,984-token prompt was found, with the footprint about 1 GB under the 6.4 GB app limit. Reading a prompt that long takes 6 minutes, so in practice a long context builds up over turns through the prompt cache.
+- **iPhone expert pool:** the default gives experts all the memory left after loading, less 1 GB: 3.0 GB at 32K context. About 75% of expert bytes are then used in place, and flash reads fall from 608 MB to about 150 MB per token. Without it (the previous release), the iPhone decoded at 7.7 tok/s cool and 6.4 hot, in 2.6 GB. The pool makes the app the largest process on the phone, so iOS ends background processes to make room.
+- **Cooling:** decode speed depends on temperature. In our tests the phone hit 10+ tok/s from a cool start, but heat-wave ambient pushed it into thermal throttling within a minute of generation. It works best atop a block of ice (a tea towel in between, for the condensation). We don't recommend this as a deployment strategy. 🤷 The iPhone figures above were measured on the block.
 - **The Air:** stayed at 6.1-6.8 tok/s through 10 minutes of continuous generation.
 - **llama.cpp comparison:** on the M2 Max, llama.cpp with the whole model resident (UD-Q4_K_XL, 27 GB in RAM) decodes at 52 tok/s. This engine is slower when the whole model fits in memory. Its point is that it doesn't need to.
 
@@ -31,7 +33,8 @@ The engine was checked against a reference running the same weights: mlx-lm's Qw
 - **Top-1 token:** chat 37/37, code 51/51, Japanese 35/35, tool call 234/239.
 - **Long prompts:** on a 6,313-token prompt, the engine agrees with the reference on 89-91% of positions. The reference agrees with itself on 90.3% when the prompt is split into chunks differently.
 - **Greedy decoding:** 200 tokens identical to the reference on chat, code and Japanese, and identical through the end of the tool call.
-- **Mac vs iPhone:** four greedy requests through the API produced token-identical output on the Mac and the iPhone.
+- **Mac vs iPhone:** four greedy requests of up to 200 tokens through the API produced token-identical output on the Mac and the iPhone. A longer, 300-token generation split at a near-tie ("pasted" against "inserted") after about 200 tokens. The previous release splits at the same token, so this comes from the two GPUs, not from a change.
+- **16-bit attention cache on the iPhone:** to leave more memory for experts, the iPhone keeps the attention cache in 16-bit by default. Against the 32-bit reference it picks the same top token at 361 of 362 positions, but greedy output matches for fewer tokens: 200, 187, 71 and 74 of 200 on chat, code, Japanese and tool call. That misses this section's thresholds. For comparison, mlx-lm running the same weights in its native bfloat16 matches the reference for 23, 29, 30 and 56 tokens. The Mac stays at 32-bit by default, with the results above.
 - **Tokenizer:** identical to Hugging Face `tokenizers` on 20,000+ strings, including random Unicode and special-token text.
 - **Chat template:** the encoder matches Qwen's `encoding_qwen4.py` on 11 conversations, covering tools, reasoning effort and roles.
 
@@ -56,7 +59,10 @@ swift build -c release
 The server listens on port 33335. Useful options:
 
 - `--keep-warm`: much faster decoding, at about 20% more energy per token.
-- `--context N`: up to 16384.
+- `--context N`: up to 32768.
+- `--expert-pool-mb N`: keep N MB of recently used experts in memory and use them in place.
+- `--io-threads N`: expert reads in flight.
+- `--kv-half`: the 16-bit attention cache (the iPhone default).
 - `--api-key KEY`
 - `--prompt "..."`: answer one prompt and exit.
 
@@ -102,12 +108,16 @@ Notes:
 - **Foreground only:** iOS doesn't let background apps use the GPU, so the app serves only while it is in the foreground. "Keep screen awake" is on by default.
 - **Memory entitlement:** the app uses `increased-memory-limit`, which a free (personal) developer team can grant. A free team can't grant `extended-virtual-addressing`, so on iOS the engine maps only the always-used tensors (about 3 GB) and reads every expert with `pread`.
 - **Free signing:** signing with a free team expires after 7 days. Reinstalling keeps the model, but deleting the app deletes it.
-- **Launch arguments** for testing go after the bundle ID in `xcrun devicectl device process launch`:
+- **Launch arguments** for testing go after the bundle ID and a `--` in `xcrun devicectl device process launch` (without the `--`, devicectl takes them as its own options):
   - `-contextLength N`
   - `-prefillChunk N`
   - `-keepWarm NO`
   - `-promptCache NO`
   - `-profile YES`
+  - `-expertPoolMB N`: `0` turns the pool off; the default is `auto`. A negative number can't be passed: iOS reads a value starting with `-` as the next argument.
+  - `-ioThreads N`
+  - `-kvHalf NO`: the 32-bit attention cache.
+  - `-benchMatmul YES`: time Metal 4 tensor-op matrix multiplies before loading (diagnostics).
 
 ## API
 
@@ -137,7 +147,8 @@ Per token:
 
 - The dense weights (attention, DeltaNet, router, shared expert, embeddings) are memory-mapped and used in place by Metal through no-copy buffers.
 - For each layer, the GPU computes the router logits. The CPU picks the top 8 experts and fetches their weights from the safetensors files in parallel. On the Mac it copies pages already in memory straight from the file mapping and reads the rest with `pread`; on the iPhone every fetch is a `pread`. Then the GPU runs the experts. Fetches that hit the page cache take about 0.1-0.3 ms; reads from flash, 1-2 ms.
-- There is no custom cache. The page cache decides what stays in memory.
+- On the Mac there is no custom cache: the page cache decides what stays in memory.
+- On the iPhone, the expert pool is a fixed block of app memory holding recently used experts. The GPU reads an expert where it sits, with no copy. A miss is read straight into a free slot, bypassing the page cache, so nothing is held twice. During a long prompt, new experts go in at the old end of the pool, so prefill doesn't flush the experts decode needs. A custom expert cache was reported to slow down an earlier iPhone port of Qwen3.5. This one avoids the copies and the double caching, and measured 30-40% faster than leaving it to the page cache.
 
 The GPU waits on the CPU 40 times per token, and the GPU's power management responds to those gaps by lowering its clock. Keep-warm runs a light GPU loop during a request so the clock stays up. On the iPhone, where it's on by default, it raises decode from 4.1 to 6.4 tok/s.
 
