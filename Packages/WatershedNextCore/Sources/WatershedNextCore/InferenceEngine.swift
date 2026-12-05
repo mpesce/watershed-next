@@ -51,6 +51,8 @@ public struct EngineConfig: Sendable {
     /// the memory left after loading, less this much headroom; 0 off (every expert read every token,
     /// leaving caching to the page cache). On iOS the default is all but 1 GB: on an iPhone 18 Pro it
     /// raised decode from about 7 to about 10 tok/s (79% of expert bytes used in place at 8K context).
+    /// Misses bypass the page cache on iOS and go through it on the Mac. Off by default on the Mac; on an
+    /// M4 Air (24 GB) at 96K context, 1,500 MB was best: 13.9 tok/s against 12.5 without, 13.3 at 3,000 MB.
     #if os(iOS)
         public var expertPoolMB = -1_000
     #else

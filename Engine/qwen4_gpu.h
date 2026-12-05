@@ -125,7 +125,7 @@ typedef struct {
     int pool_n, pool_head, pool_tail;
     unsigned pool_stamp, *pool_pin;
     int *pool_slot, *pool_ex, *pool_prev, *pool_next;
-    int fd_x[Q4_MAX_FILES];           // descriptors for expert reads (F_NOCACHE with the pool; kept open
+    int fd_x[Q4_MAX_FILES];           // descriptors for expert reads (F_NOCACHE with the pool on iOS; kept open
                                       // for the engine's lifetime, which is the process's)
     uint64_t pool_hit_bytes;          // expert bytes used in place from the pool
     // Expert reads run on other threads, which must not q4_die (a longjmp onto another thread's stack):
@@ -146,7 +146,14 @@ static size_t q4g_page;
 // Expert pool and read options, set before q4g_init; the environment (Q4G_POOL_MB, Q4G_POOL_NOCACHE,
 // Q4G_IO_THREADS) overrides them.
 static int q4g_pool_mb = 0;       // > 0: keep this many MB of experts across tokens (Q4GPU.pool_n)
-static int q4g_pool_nocache = 1;  // with the pool: read expert misses with F_NOCACHE (no page-cache copy)
+// With the pool, how expert misses are read. iOS: with F_NOCACHE, since the page cache gets little room
+// there and would only hold a second copy. macOS: through the page cache, which can hold much of the model
+// and serves most misses (M4 Air, 24 GB, 1.5 GB pool: 13.9 tok/s, against 12.5 without the pool).
+#if TARGET_OS_IPHONE
+static int q4g_pool_nocache = 1;
+#else
+static int q4g_pool_nocache = 0;
+#endif
 static int q4g_io_threads = 0;    // > 0: expert reads on this many dedicated threads; 0: dispatch_apply
 static int q4g_kv_half = 0;       // QSA K / V caches in float16 (half the memory); env Q4G_KV_HALF
 static long q4g_fail_read = 0;    // test hook (env Q4G_FAIL_READ=N): the Nth expert read from now fails

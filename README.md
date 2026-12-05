@@ -17,12 +17,13 @@ Decode speed is for 500 tokens after a short chat prompt (300 on the iPhone), 4-
 | --- | --- | --- | --- | --- |
 | M2 Max, 32 GB | 16.9 tok/s | 27.6 tok/s | 1.4 / 3.5 / 14.9 s | 2.2-2.5 GB |
 | M4 MacBook Air, 24 GB (other apps open) | 6.5-6.8 tok/s | 9.0-9.3 tok/s | 7.3 / 14.8 / 61.5 s | 2.2-2.5 GB |
+| M4 MacBook Air, 24 GB, 96K context, 1.5 GB expert pool | not measured | 13.9 tok/s | 87,983 tokens in 848 s | 5.9 GB |
 | iPhone 18 Pro, 12 GB | not measured | 10.1 tok/s (cool start), 8.9 tok/s (second request) | 15,984 tokens in 173 s, 29,984 in 360 s | 5.4 GB |
 
 - **Context:** 32K on the iPhone and 16K on the Mac by default. On the iPhone, a fact hidden in a 29,984-token prompt was found, with the footprint about 1 GB under the 6.4 GB app limit. Reading a prompt that long takes 6 minutes, so in practice a long context builds up over turns through the prompt cache.
 - **iPhone expert pool:** the default gives experts all the memory left after loading, less 1 GB: 3.0 GB at 32K context. About 75% of expert bytes are then used in place, and flash reads fall from 608 MB to about 150 MB per token. Without it (the previous release), the iPhone decoded at 7.7 tok/s cool and 6.4 hot, in 2.6 GB. The pool makes the app the largest process on the phone, so iOS ends background processes to make room.
 - **Cooling:** decode speed depends on temperature. Over 10 minutes of continuous generation from a cool start, in heat-wave ambient, the phone gave 11.4 tok/s in the first minute and settled at about 7.5 tok/s from minute 4. It works best atop a block of ice (a tea towel in between, for the condensation): 11.6 tok/s at first, settling at about 8. We don't recommend this as a deployment strategy. 🤷 The other iPhone figures above were measured on the block.
-- **The Air:** stayed at 6.1-6.8 tok/s through 10 minutes of continuous generation.
+- **The Air:** with default settings and other apps open, it stayed at 6.1-6.8 tok/s through 10 minutes of continuous generation. With other apps closed and `--context 98304 --kv-half --keep-warm --expert-pool-mb 1500`, it decodes at 13.9 tok/s, against 12.5 without the pool, in 5.9 GB of app memory. A fact hidden in an 87,983-token prompt was found; reading it took 14 minutes. A bigger pool is slower on a Mac: 3 GB gave 13.3 tok/s, because the pool takes memory macOS would otherwise use to cache experts.
 - **llama.cpp comparison:** on the M2 Max, llama.cpp with the whole model resident (UD-Q4_K_XL, 27 GB in RAM) decodes at 52 tok/s. This engine is slower when the whole model fits in memory. Its point is that it doesn't need to.
 
 ## Correctness
@@ -60,7 +61,7 @@ The server listens on port 33335. Useful options:
 
 - `--keep-warm`: much faster decoding, at about 20% more energy per token.
 - `--context N`: up to 32768.
-- `--expert-pool-mb N`: keep N MB of recently used experts in memory and use them in place.
+- `--expert-pool-mb N`: keep N MB of recently used experts in memory and use them in place. On a Mac, misses still go through the page cache, so a modest pool works best: 1500 on a 24 GB Air.
 - `--io-threads N`: expert reads in flight.
 - `--kv-half`: the 16-bit attention cache (the iPhone default).
 - `--api-key KEY`
@@ -147,7 +148,7 @@ Per token:
 
 - The dense weights (attention, DeltaNet, router, shared expert, embeddings) are memory-mapped and used in place by Metal through no-copy buffers.
 - For each layer, the GPU computes the router logits. The CPU picks the top 8 experts and fetches their weights from the safetensors files in parallel. On the Mac it copies pages already in memory straight from the file mapping and reads the rest with `pread`; on the iPhone every fetch is a `pread`. Then the GPU runs the experts. Fetches that hit the page cache take about 0.1-0.3 ms; reads from flash, 1-2 ms.
-- On the Mac there is no custom cache: the page cache decides what stays in memory.
+- On the Mac, by default, there is no custom cache: the page cache decides what stays in memory. The optional pool (`--expert-pool-mb`) keeps recently used experts in place, and misses are still read through the page cache.
 - On the iPhone, the expert pool is a fixed block of app memory holding recently used experts. The GPU reads an expert where it sits, with no copy. A miss is read straight into a free slot, bypassing the page cache, so nothing is held twice. During a long prompt, new experts go in at the old end of the pool, so prefill doesn't flush the experts decode needs. A custom expert cache was reported to slow down an earlier iPhone port of Qwen3.5. This one avoids the copies and the double caching, and measured 30-40% faster than leaving it to the page cache.
 
 The GPU waits on the CPU 40 times per token, and the GPU's power management responds to those gaps by lowering its clock. Keep-warm runs a light GPU loop during a request so the clock stays up. On the iPhone, where it's on by default, it raises decode from 4.1 to 6.4 tok/s.
