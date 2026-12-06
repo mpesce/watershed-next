@@ -1,13 +1,13 @@
 # watershed-next
 
-An OpenAI-compatible server for **Qwen4-35B-A3B** that runs on an Apple Silicon Mac or an iPhone. On a Mac it needs about 2.5 GB of memory. On the iPhone it also fills most of the app's memory allowance with recently used experts, for about 10 tok/s from a cool start.
+An OpenAI-compatible server for **Qwen4-35B-A3B** that runs on an Apple Silicon Mac, an iPhone or an iPad. On a Mac it needs about 2.5 GB of memory. On the iPhone it also fills most of the app's memory allowance with recently used experts, for about 10 tok/s from a cool start. On a device with 8 GB, such as an iPad Pro with M2, it runs but slowly: about 3 tok/s, because too little of the model fits in memory and most experts come from flash.
 
 The model is 34 GB at 4-bit. Each token uses only 8 of the 256 experts in each of the 40 layers. So the engine keeps the always-used weights mapped and reads the routed experts from flash as each token needs them. On the Mac it leaves caching to the operating system's page cache. On the iPhone it keeps recently used experts in a pool in the app's own memory. The engine is written in C, Objective-C and Metal; the server and app are in Swift. Nothing runs in Python at inference time.
 
 - **Mac:** a command-line server (`watershed-next-cli`).
-- **iPhone:** an app with a status screen and no chat UI. Put it on a local network and point any OpenAI client at it.
+- **iPhone and iPad:** an app with a status screen and no chat UI. Put it on a local network and point any OpenAI client at it.
 
-Status: experimental, text only. It is tested on an M2 Max (32 GB), an M4 MacBook Air (24 GB) and an iPhone 18 Pro (12 GB).
+Status: experimental, text only. It is tested on an M2 Max (32 GB), an M4 MacBook Air (24 GB), an iPhone 18 Pro (12 GB) and an iPad Pro 11-inch with M2 (8 GB).
 
 ## Performance
 
@@ -19,10 +19,12 @@ Decode speed is for 500 tokens after a short chat prompt (300 on the iPhone), 4-
 | M4 MacBook Air, 24 GB (other apps open) | 6.5-6.8 tok/s | 9.0-9.3 tok/s | 7.3 / 14.8 / 61.5 s | 2.2-2.5 GB |
 | M4 MacBook Air, 24 GB, 96K context, 1.5 GB expert pool | not measured | 13.9 tok/s | 87,983 tokens in 848 s | 5.9 GB |
 | iPhone 18 Pro, 12 GB | not measured | 10.1 tok/s (cool start), 8.9 tok/s (second request) | 15,984 tokens in 173 s, 29,984 in 360 s | 5.4 GB |
+| iPad Pro 11-inch (M2), 8 GB, 16K context, no expert pool | not measured | about 3 tok/s (2.7-3.6) | 3,580 tokens in 89 s | 1.9 GB |
 
-- **Context:** 32K on the iPhone and 16K on the Mac by default. On the iPhone, a fact hidden in a 29,984-token prompt was found, with the footprint about 1 GB under the 6.4 GB app limit. Reading a prompt that long takes 6 minutes, so in practice a long context builds up over turns through the prompt cache.
+- **Context:** by default 32K on the iPhone, and 16K on the Mac and on devices with less than 10 GB of RAM. On the iPhone, a fact hidden in a 29,984-token prompt was found, with the footprint about 1 GB under the 6.4 GB app limit. Reading a prompt that long takes 6 minutes, so in practice a long context builds up over turns through the prompt cache.
 - **iPhone expert pool:** the default gives experts all the memory left after loading, less 1 GB: 3.0 GB at 32K context. About 75% of expert bytes are then used in place, and flash reads fall from 608 MB to about 150 MB per token. Without it (the previous release), the iPhone decoded at 7.7 tok/s cool and 6.4 hot, in 2.6 GB. The pool makes the app the largest process on the phone, so iOS ends background processes to make room.
 - **Cooling:** decode speed depends on temperature. Over 10 minutes of continuous generation from a cool start, in heat-wave ambient, the phone gave 11.4 tok/s in the first minute and settled at about 7.5 tok/s from minute 4. It works best atop a block of ice (a tea towel in between, for the condensation): 11.6 tok/s at first, settling at about 8. We don't recommend this as a deployment strategy. 🤷 The other iPhone figures above were measured on the block.
+- **8 GB devices are slow: about 3 tok/s.** On an iPad Pro with M2 and 8 GB, iPadOS allowed the app all 8 GB, backed by swap. So the iPhone settings passed the memory check, then thrashed: the always-used weights were pushed out of memory and decode fell below 1 tok/s. On devices with less than 10 GB of RAM the app now defaults to 16K context, no expert pool and 1,024-token prefill batches, and the iPad decodes at about 3 tok/s in 1.9 GB. Its GPU needs about 50 ms a token, close to the Air; the rest is waiting for experts. Only about half of them are found in memory, and each read from its flash takes 4-8 ms, against 1-2 ms on the iPhone. A 1 GB pool gained nothing, and a 2 GB pool about 10% while iPadOS ended its own services for memory. Context size made no measurable difference between 8K and 32K. The iPad, too, was measured on the ice block.
 - **The Air:** with default settings and other apps open, it stayed at 6.1-6.8 tok/s through 10 minutes of continuous generation. With other apps closed and `--context 98304 --kv-half --keep-warm --expert-pool-mb 1500`, it decodes at 13.9 tok/s, against 12.5 without the pool, in 5.9 GB of app memory. A fact hidden in an 87,983-token prompt was found; reading it took 14 minutes. A bigger pool is slower on a Mac: 3 GB gave 13.3 tok/s, because the pool takes memory macOS would otherwise use to cache experts.
 - **llama.cpp comparison:** on the M2 Max, llama.cpp with the whole model resident (UD-Q4_K_XL, 27 GB in RAM) decodes at 52 tok/s. This engine is slower when the whole model fits in memory. Its point is that it doesn't need to.
 
@@ -43,7 +45,7 @@ The engine was checked against a reference running the same weights: mlx-lm's Qw
 
 - An Apple Silicon Mac, macOS 15 or later. Built with Xcode 27.2 and Swift 6.4.
 - The weights: [`unsloth/Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit), 34 GB. The engine reads `config.json`, `tokenizer.json` and `model-*.safetensors` from that folder as downloaded, with no conversion step.
-- For the iPhone: iOS 18 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and about 35 GB free on the phone. Only the iPhone 18 Pro (12 GB) has been tested.
+- For the iPhone or iPad: iOS or iPadOS 18 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and about 35 GB free on the device. Tested on an iPhone 18 Pro (12 GB) and an iPad Pro 11-inch with M2 (8 GB).
 
 ```bash
 hf download unsloth/Qwen4-35B-A3B-MLX-4bit --local-dir models/Qwen4-35B-A3B-MLX-4bit
@@ -108,7 +110,7 @@ Notes:
 
 - **Foreground only:** iOS doesn't let background apps use the GPU, so the app serves only while it is in the foreground. "Keep screen awake" is on by default.
 - **Memory entitlement:** the app uses `increased-memory-limit`, which a free (personal) developer team can grant. A free team can't grant `extended-virtual-addressing`, so on iOS the engine maps only the always-used tensors (about 3 GB) and reads every expert with `pread`.
-- **Memory check:** before loading, the app works out how much memory the chosen context needs and compares it with what iOS allows the app. At the default 32K it needs about 3.8 GB, against 6.3 GB available on the iPhone 18 Pro. If a phone has too little, the app shows a message instead of being shut down by iOS partway through loading. Phones with less memory than the 18 Pro haven't been tested.
+- **Memory check:** before loading, the app works out how much memory the chosen context needs and compares it with what iOS allows the app. At the default 32K it needs about 3.8 GB, against 6.3 GB available on the iPhone 18 Pro. If a device has too little, the app shows a message instead of being shut down by iOS partway through loading. iPadOS may allow an app as much memory as the device has, backed by swap, so on an iPad the check passes easily; the smaller defaults for devices under 10 GB keep it out of swap.
 - **Free signing:** signing with a free team expires after 7 days. Reinstalling keeps the model, but deleting the app deletes it.
 - **Launch arguments** for testing go after the bundle ID and a `--` in `xcrun devicectl device process launch` (without the `--`, devicectl takes them as its own options):
   - `-contextLength N`
@@ -116,7 +118,7 @@ Notes:
   - `-keepWarm NO`
   - `-promptCache NO`
   - `-profile YES`
-  - `-expertPoolMB N`: `0` turns the pool off; the default is `auto`. A negative number can't be passed: iOS reads a value starting with `-` as the next argument.
+  - `-expertPoolMB N`: `0` turns the pool off; the default is `auto`, or off on a device with less than 10 GB of RAM. A negative number can't be passed: iOS reads a value starting with `-` as the next argument.
   - `-ioThreads N`
   - `-kvHalf NO`: the 32-bit attention cache.
   - `-benchMatmul YES`: time Metal 4 tensor-op matrix multiplies before loading (diagnostics).

@@ -9,21 +9,33 @@ import Foundation
 #endif
 
 public struct EngineConfig: Sendable {
+    /// An iOS device with less than 10 GB of RAM (tested: iPad Pro 11-inch M2, 8 GB). iPadOS let the app have
+    /// as much memory as that iPad has, backed by swap, so the 12 GB defaults below passed the memory check
+    /// and then thrashed: the always-used weights were pushed out of memory and decode fell below 1 tok/s.
+    /// Such devices get 16K context, no expert pool and 1,024-token prefill chunks instead: about 3 tok/s
+    /// and 1.9 GB on that iPad, where flash reads, not the GPU, set the pace.
+    #if os(iOS)
+        public static let isSmallMemoryDevice = ProcessInfo.processInfo.physicalMemory < 10_000_000_000
+    #else
+        public static let isSmallMemoryDevice = false
+    #endif
     /// The Unsloth MLX 4-bit model folder (config.json, tokenizer.json, the safetensors shards).
     public var modelDirectory: URL
     /// Name reported by /v1/models and echoed in responses.
     public var modelID = "qwen4-35b-a3b-4bit"
     /// Positions per request (prompt + completion). The KV caches are allocated for it at load,
     /// about 48 KB per position (28 KB with `kvHalf`). iPhone 18 Pro, 32K with kvHalf: 0.9 GB, leaving
-    /// a 3.0 GB expert pool.
+    /// a 3.0 GB expert pool. 16K on a small-memory device.
     #if os(iOS)
-        public var contextLength = 32_768
+        public var contextLength = EngineConfig.isSmallMemoryDevice ? 16_384 : 32_768
     #else
         public var contextLength = 16_384
     #endif
     /// Prompt tokens per prefill chunk (up to 2,048). Each chunk reads nearly every expert of
-    /// each layer once, so larger chunks prefill faster.
-    public var prefillChunk = 2_048
+    /// each layer once, so larger chunks prefill faster; their activations take memory, about 0.25 GB per
+    /// 512 tokens. 1,024 on a small-memory device: on the 8 GB iPad a 3,580-token prompt took 120 s at 512,
+    /// 89 s at 1,024 and 71 s at 2,048.
+    public var prefillChunk = EngineConfig.isSmallMemoryDevice ? 1_024 : 2_048
     /// Hold the GPU clock up while a request runs: on an M2 Max decode goes from ~17 to ~27 tok/s
     /// for ~20% more energy per token; on an iPhone 18 Pro from ~4.1 to ~6.4 tok/s (hot phone).
     /// On by default on iOS, off on the Mac.
@@ -53,8 +65,10 @@ public struct EngineConfig: Sendable {
     /// raised decode from about 7 to about 10 tok/s (79% of expert bytes used in place at 8K context).
     /// Misses bypass the page cache on iOS and go through it on the Mac. Off by default on the Mac; on an
     /// M4 Air (24 GB) at 96K context, 1,500 MB was best: 13.9 tok/s against 12.5 without, 13.3 at 3,000 MB.
+    /// Off on a small-memory device: on the 8 GB iPad, 1 GB gained nothing and 2 GB about 10% while iPadOS
+    /// ended its own services for memory.
     #if os(iOS)
-        public var expertPoolMB = -1_000
+        public var expertPoolMB = EngineConfig.isSmallMemoryDevice ? 0 : -1_000
     #else
         public var expertPoolMB = 0
     #endif

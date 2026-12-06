@@ -106,8 +106,9 @@ static void q4e_check_memory(const Q4Model *m, const Q4EngineOptions *o) {
     const double head = (o->expert_pool_mb < 0 ? -(double)o->expert_pool_mb : Q4E_HEADROOM_MB) * 1e6;
     const double need = bufs + experts + own + head, avail = (double)os_proc_available_memory();
     fprintf(stderr, "qwen4: memory for %d positions: buffers %.2f GB (%.2f GB grow with the context), experts %.2f GB, "
-                    "snapshots %.2f GB, headroom %.2f GB: %.2f GB needed, %.2f GB available\n",
-            o->context, bufs / 1e9, grows / 1e9, experts / 1e9, own / 1e9, head / 1e9, need / 1e9, avail / 1e9);
+                    "snapshots %.2f GB, headroom %.2f GB: %.2f GB needed, %.2f GB available (device RAM %.2f GB)\n",
+            o->context, bufs / 1e9, grows / 1e9, experts / 1e9, own / 1e9, head / 1e9, need / 1e9, avail / 1e9,
+            NSProcessInfo.processInfo.physicalMemory / 1e9);
     if (avail > 0 && need > avail) {
         char ctx[32];
         q4e_group_digits(ctx, sizeof ctx, o->context);

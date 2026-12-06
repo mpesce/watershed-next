@@ -77,7 +77,8 @@ final class AppModel {
     /// Engine settings, with launch-argument overrides for testing, e.g.
     /// `-contextLength 8192 -prefillChunk 512 -keepWarm YES -promptCache NO -profile YES -expertPoolMB 2000
     /// -ioThreads 16 -kvHalf YES -benchMatmul YES` (`-expertPoolMB 0` turns the pool off;
-    /// `auto`, the default, is all the memory left after loading, less 1 GB)
+    /// `auto`, the default, is all the memory left after loading, less 1 GB; devices with less than 10 GB of RAM
+    /// default to no pool, 16K context and 1,024-token chunks: see `EngineConfig.isSmallMemoryDevice`)
     /// (after the bundle id in `xcrun devicectl device process launch`). They last for that launch.
     private static func makeEngineConfig(modelDirectory: URL) -> EngineConfig {
         var config = EngineConfig(modelDirectory: modelDirectory)
