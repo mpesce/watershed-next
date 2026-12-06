@@ -78,6 +78,47 @@ static void q4e_state_copy(Q4Engine *e, int which, int save) {
     else g->cpu = e->snap[which].cpu;
 }
 
+// Headroom kept free beyond what the engine allocates, as the automatic expert pool keeps (-expert_pool_mb).
+enum { Q4E_HEADROOM_MB = 1000 };
+
+static void q4e_group_digits(char *out, size_t len, long v) {  // 32768 -> "32,768"
+    char tmp[32];
+    const int n = snprintf(tmp, sizeof tmp, "%ld", v);
+    size_t j = 0;
+    for (int i = 0; i < n && j + 2 < len; i++) {
+        if (i > 0 && (n - i) % 3 == 0) out[j++] = ',';
+        out[j++] = tmp[i];
+    }
+    out[j] = 0;
+}
+
+// iOS terminates an app that goes past its memory limit, with no chance to say why, and q4g_init zero-fills
+// every buffer as it allocates it. So before allocating, estimate what loading needs for this context and
+// refuse with a message if this device does not let the app have it. Called after q4_load.
+static void q4e_check_memory(const Q4Model *m, const Q4EngineOptions *o) {
+#if TARGET_OS_IPHONE
+    const Q4Config *c = &m->c;
+    const int smax = o->chunk < 2048 ? o->chunk : 2048;
+    size_t grows = 0, state = 0;
+    const double bufs = q4g_plan_bytes(c, o->context, smax, o->kv_half, &grows, &state);
+    const double experts = q4g_min_expert_bytes(m, smax, o->expert_pool_mb);
+    const double own = (double)Q4E_SNAPS * (state + (size_t)o->context * 4) + (double)o->context * 4 + (double)c->vocab * 3;
+    const double head = (o->expert_pool_mb < 0 ? -(double)o->expert_pool_mb : Q4E_HEADROOM_MB) * 1e6;
+    const double need = bufs + experts + own + head, avail = (double)os_proc_available_memory();
+    fprintf(stderr, "qwen4: memory for %d positions: buffers %.2f GB (%.2f GB grow with the context), experts %.2f GB, "
+                    "snapshots %.2f GB, headroom %.2f GB: %.2f GB needed, %.2f GB available\n",
+            o->context, bufs / 1e9, grows / 1e9, experts / 1e9, own / 1e9, head / 1e9, need / 1e9, avail / 1e9);
+    if (avail > 0 && need > avail) {
+        char ctx[32];
+        q4e_group_digits(ctx, sizeof ctx, o->context);
+        q4_die("Not enough memory on this device. Loading with a %s-token context needs about %.1f GB, and only "
+               "%.1f GB is available to this app.", ctx, need / 1e9, avail / 1e9);
+    }
+#else
+    (void)m, (void)o;
+#endif
+}
+
 Q4Engine *q4e_load(const Q4EngineOptions *o, char *err, size_t errlen) {
     if (!o || !o->model_dir || !o->shader_path) {
         q4e_err(err, errlen, "model_dir and shader_path are required");
@@ -104,6 +145,7 @@ Q4Engine *q4e_load(const Q4EngineOptions *o, char *err, size_t errlen) {
         if (q4_bpe_load(&e->tok, path, q4_die_msg, sizeof q4_die_msg) != 0) q4_die("%s", q4_die_msg);
         e->m = q4_alloc(sizeof(Q4Model));
         q4_load(e->m, o->model_dir);
+        q4e_check_memory(e->m, o);
         e->g = q4_alloc(sizeof(Q4GPU));
         q4g_init(e->g, e->m, o->shader_path, o->context, o->chunk < 2048 ? o->chunk : 2048);
         e->g->mmap_reads = !o->pread_only && !o->map_tensors_only;

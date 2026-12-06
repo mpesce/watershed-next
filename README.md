@@ -108,6 +108,7 @@ Notes:
 
 - **Foreground only:** iOS doesn't let background apps use the GPU, so the app serves only while it is in the foreground. "Keep screen awake" is on by default.
 - **Memory entitlement:** the app uses `increased-memory-limit`, which a free (personal) developer team can grant. A free team can't grant `extended-virtual-addressing`, so on iOS the engine maps only the always-used tensors (about 3 GB) and reads every expert with `pread`.
+- **Memory check:** before loading, the app works out how much memory the chosen context needs and compares it with what iOS allows the app. At the default 32K it needs about 3.8 GB, against 6.3 GB available on the iPhone 18 Pro. If a phone has too little, the app shows a message instead of being shut down by iOS partway through loading. Phones with less memory than the 18 Pro haven't been tested.
 - **Free signing:** signing with a free team expires after 7 days. Reinstalling keeps the model, but deleting the app deletes it.
 - **Launch arguments** for testing go after the bundle ID and a `--` in `xcrun devicectl device process launch` (without the `--`, devicectl takes them as its own options):
   - `-contextLength N`

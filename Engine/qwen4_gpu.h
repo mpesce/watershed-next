@@ -251,9 +251,12 @@ static Q4GQ q4g_qt(Q4GPU *g, const QT *q) {
     return (Q4GQ){q4g_wrap(g, q->w, wbytes), q4g_wrap(g, q->s, sbytes), q4g_wrap(g, q->b, sbytes), q->out, q->in, q->bits};
 }
 
+static size_t q4g_buf_total;  // bytes allocated by q4g_buf since q4g_init began, to check q4g_plan_bytes
+
 static id<MTLBuffer> q4g_buf(Q4GPU *g, size_t bytes) {
     id<MTLBuffer> b = q4g_hold([g->dev newBufferWithLength:bytes ? bytes : 16 options:MTLResourceStorageModeShared], "buffer");
     memset(b.contents, 0, b.length);
+    q4g_buf_total += bytes ? bytes : 16;
     return b;
 }
 
@@ -276,9 +279,79 @@ static id<MTLComputePipelineState> q4g_pipe(Q4GPU *g, id<MTLLibrary> lib, NSStri
     return q4g_hold(p, name.UTF8String);
 }
 
+// The Metal buffers q4g_init allocates for a context of cap positions and chunks of up to smax tokens, in
+// bytes: the attention and index caches, the recurrent state and the activations. Expert staging (or the
+// pool) is not included. *grows (if not NULL) gets the part that grows with the context, *state the
+// recurrent state a prompt-cache snapshot copies. Keep in step with q4g_init, which checks it at load.
+static size_t q4g_plan_bytes(const Q4Config *c, int cap, int smax, int kv_half, size_t *grows, size_t *state) {
+    const size_t S = smax, d = c->hidden, hcd = (size_t)c->hc * d, kd = (size_t)c->lin_nk * c->lin_dk;
+    const size_t vd = (size_t)c->lin_nv * c->lin_dv, cd = 2 * kd + vd, kvd = (size_t)c->n_kv * c->head_dim;
+    const size_t KB = c->idx_budget / c->idx_ratio, lr = c->hc_lowrank, TK = c->topk, MI = c->moe_inter;
+    const size_t SI = c->shared_inter, NE = c->n_experts, nv = c->lin_nv, nh = c->n_heads, hd = c->head_dim;
+    const size_t idd = c->idx_dim, sc = (size_t)cap / c->idx_ratio + 1;
+    size_t ctx = 0, fixed = 0, st = 0;
+#define A(sum, bytes) ((sum) += (bytes) ? (size_t)(bytes) : 16)
+#define F(floats) A(fixed, (size_t)(floats) * 4)
+    for (int l = 0; l < c->n_layers; l++)
+        if (c->is_attn[l]) {
+            A(ctx, (size_t)cap * kvd * (kv_half ? 2 : 4)), A(ctx, (size_t)cap * kvd * (kv_half ? 2 : 4));
+            A(ctx, (size_t)cap * idd * 4), A(ctx, sc * idd * 4);
+        } else {
+            A(st, (size_t)(c->lin_conv - 1) * cd * 4), A(st, nv * c->lin_dv * c->lin_dk * 4);
+        }
+    F(S * hcd); F(S * hcd); F(S * (lr + c->hc)); F(S * lr); F(S * hcd);
+    F(S * d); F(S * c->hc); F(S * d); F(S * d); F(S * c->hc); F(S * d);
+    F(S * cd); F(S * vd); F(S * nv); F(S * nv); F(S * cd); F(S * nv); F(S * nv); F(S * vd);
+    F(S * 2 * nh * hd); F(S * kvd); F(S * kvd); F(S * (c->idx_heads + 1) * idd); F(S * nh * hd);
+    F(S * c->idx_heads * idd); F(S * nh * hd); F((size_t)16 * c->n_kv * Q4G_QSA_PARTS * 8 * (hd + 2));
+    A(ctx, S * sc * 4); F(S * KB); F(S * KB);
+    F(S * NE); F(S * TK); F(S * TK * d); F(S * TK * MI); F(S * TK * MI);
+    F(S * TK * MI); F(S * SI); F(S * SI); F(S * SI); F(S * d); F(S);
+    F(3 * NE); F(S * TK); F(S * c->ple_dim); F(S * d);
+    A(st, (size_t)(c->ple_conv_k - 1) * c->ngram * hcd * 4);
+    F(S * d); F((size_t)Q4G_LOGIT_ROWS * c->vocab); F(16);
+    A(ctx, (size_t)cap * c->rotary_dim * 4);
+#undef F
+#undef A
+    if (grows) *grows = ctx;
+    if (state) *state = st;
+    return ctx + fixed + st;
+}
+
+// One expert slot: gate (w, s, b), up (w, s, b), down (w, s, b), each 256-byte aligned, rounded up to whole
+// pages. off (if not NULL) gets the offsets within the slot.
+static size_t q4g_slot_layout(const Q4Model *m, uint64_t off[3][3]) {
+    const Q4Layer *L0 = &m->L[0];
+    size_t o = 0;
+    for (int i = 0; i < 3; i++) {
+        const uint64_t len[3] = {L0->ex[i].w_stride, L0->ex[i].s_stride, L0->ex[i].b_stride};
+        for (int j = 0; j < 3; j++) {
+            if (off) off[i][j] = o;
+            o += (len[j] + 255) & ~255ull;
+        }
+    }
+    const size_t page = getpagesize();
+    return (o + page - 1) & ~(page - 1);
+}
+
+// The smallest expert buffer q4g_init allocates: the staging buffer without the pool, the pool's minimum
+// with the automatic pool (pool_mb < 0), or the pool of pool_mb MB.
+__attribute__((unused)) static size_t q4g_min_expert_bytes(const Q4Model *m, int smax, int pool_mb) {
+    const Q4Config *c = &m->c;
+    const size_t slot = q4g_slot_layout(m, NULL), all = (size_t)c->n_layers * c->n_experts;
+    size_t n = (size_t)smax * c->topk < (size_t)c->n_experts ? (size_t)smax * c->topk : (size_t)c->n_experts;
+    if (pool_mb != 0) {
+        n = pool_mb > 0 ? (size_t)pool_mb * 1000000 / slot : 0;
+        if (n < (size_t)c->n_experts + 64) n = c->n_experts + 64;
+        if (n > all) n = all;
+    }
+    return n * slot;
+}
+
 // cap: context length; smax: largest chunk.
 static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int smax) {
     memset(g, 0, sizeof(*g));
+    q4g_buf_total = 0;
     if (getenv("Q4G_KV_HALF")) q4g_kv_half = atoi(getenv("Q4G_KV_HALF"));
     g->kv_half = q4g_kv_half;
     q4g_keep = [NSMutableArray array];
@@ -392,15 +465,12 @@ static void q4g_init(Q4GPU *g, Q4Model *m, const char *shader_path, int cap, int
             rt[(size_t)p * rd + i] = (float)cos(a), rt[(size_t)p * rd + hr + i] = (float)sin(a);
         }
 #undef B
-    // Expert staging: one slot per expert the chunk can use: gate (w, s, b), up (w, s, b), down (w, s, b).
-    const Q4Layer *L0 = &m->L[0];
-    size_t o = 0;
-    for (int i = 0; i < 3; i++) {
-        g->ex_off[i][0] = o, o += (L0->ex[i].w_stride + 255) & ~255ull;
-        g->ex_off[i][1] = o, o += (L0->ex[i].s_stride + 255) & ~255ull;
-        g->ex_off[i][2] = o, o += (L0->ex[i].b_stride + 255) & ~255ull;
-    }
-    g->slot = (o + q4g_page - 1) & ~(q4g_page - 1);
+    const size_t planned = q4g_plan_bytes(c, cap, smax, g->kv_half, NULL, NULL);
+    if (planned != q4g_buf_total)
+        fprintf(stderr, "qwen4: warning: allocated %zu bytes of buffers but q4g_plan_bytes expected %zu; "
+                        "the memory check before loading is out of date\n", q4g_buf_total, planned);
+    // Expert staging: one slot per expert the chunk can use.
+    g->slot = q4g_slot_layout(m, g->ex_off);
     g->nslots = (int)(S * TK < (size_t)c->n_experts ? S * TK : (size_t)c->n_experts);
     if (getenv("Q4G_POOL_MB")) q4g_pool_mb = atoi(getenv("Q4G_POOL_MB"));
     if (getenv("Q4G_POOL_NOCACHE")) q4g_pool_nocache = atoi(getenv("Q4G_POOL_NOCACHE"));
