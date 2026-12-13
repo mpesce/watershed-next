@@ -68,8 +68,16 @@ public struct ToolCallExtractor: Sendable {
 
     private static let callPattern = try! NSRegularExpression(
         pattern: #"^\r?\n<function=(.*?)>\r?\n(.*?)</function>\r?\n$"#, options: [.dotMatchesLineSeparators])
+    /// encoding_qwen4.py's `_PARAMETER_RE`, plus empty values. The official encoder writes an empty
+    /// value as `<parameter=x>\n\n</parameter>`, but the model sometimes writes `<parameter=x>\n</parameter>`
+    /// (for example an edit tool's empty `newString` when deleting a line). The reference pattern needs
+    /// a newline on each side of the value, so it reads that form's value as running on to the end of the
+    /// *next* parameter, or drops it when it's the last one. The lazy optional group tries "no value"
+    /// first, which matches only when `</parameter>` follows the opening tag directly; every other
+    /// input parses as the reference parses it. Same fix as llama.cpp #33772.
     private static let parameterPattern = try! NSRegularExpression(
-        pattern: #"(?:^|\r?\n)<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>"#, options: [.dotMatchesLineSeparators])
+        pattern: #"(?:^|\r?\n)<parameter=(.*?)>(?:\r?\n)?(?:(.*?)\r?\n)??</parameter>"#,
+        options: [.dotMatchesLineSeparators])
 
     /// `inner` is the text between `<tool_call>` and `</tool_call>`.
     static func parse(_ inner: String) -> Piece {
@@ -83,7 +91,8 @@ public struct ToolCallExtractor: Sendable {
         var args: [(String, OrderedJSON)] = []
         for p in parameterPattern.matches(in: body, range: NSRange(location: 0, length: bns.length)) {
             let key = bns.substring(with: p.range(at: 1))
-            let raw = bns.substring(with: p.range(at: 2))
+            let v = p.range(at: 2)
+            let raw = v.location == NSNotFound ? "" : bns.substring(with: v)  // no value group: empty
             let value = OrderedJSON.parse(raw) ?? .string(raw)
             if let i = args.firstIndex(where: { $0.0 == key }) {
                 args[i].1 = value  // a Python dict keeps the first position and the last value

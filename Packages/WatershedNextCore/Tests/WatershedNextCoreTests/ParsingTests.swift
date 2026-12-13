@@ -24,6 +24,24 @@ import Testing
     #expect(out == [.content("Let me check."), .call(name: "get_weather", arguments: #"{"city":"Paris","days":3}"#)])
 }
 
+@Test func emptyToolCallParameters() {
+    func call(_ params: String) -> ToolCallExtractor.Piece {
+        ToolCallExtractor.parse("\n<function=edit>\n" + params + "</function>\n")
+    }
+    let foo = "<parameter=oldString>\nfoo\n</parameter>\n"
+    let edit = #"{"newString":"","oldString":"foo"}"#
+    // Empty, one newline, before another parameter: the reference pattern swallows oldString.
+    #expect(call("<parameter=newString>\n</parameter>\n" + foo) == .call(name: "edit", arguments: edit))
+    // Empty, one newline, as the last parameter: the reference pattern drops it.
+    #expect(call(foo + "<parameter=newString>\n</parameter>\n")
+        == .call(name: "edit", arguments: #"{"oldString":"foo","newString":""}"#))
+    // The official encoder's blank-line form, and no newline at all.
+    #expect(call("<parameter=newString>\n\n</parameter>\n" + foo) == .call(name: "edit", arguments: edit))
+    #expect(call("<parameter=newString></parameter>\n" + foo) == .call(name: "edit", arguments: edit))
+    // Unchanged: a value that starts with a blank line keeps it, and a value can span lines.
+    #expect(call("<parameter=s>\n\nx\ny\n</parameter>\n") == .call(name: "edit", arguments: #"{"s":"\nx\ny"}"#))
+}
+
 @Test func unclosedToolCallBecomesText() {
     var x = ToolCallExtractor()
     var out = x.feed("<tool_call>\n<function=f>\n")
