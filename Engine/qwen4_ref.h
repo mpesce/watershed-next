@@ -29,6 +29,7 @@
 #define Q4_MAX_LAYERS 64
 #define Q4_MAX_FILES 16
 #define Q4_MAX_PLE_HEADS 32
+#define Q4_MAX_PLE_SEGS 256  // engram table pieces: one per head, or equal shards
 
 // Fatal error. A library caller (qwen4_api.m) sets q4_die_jmp to get control back instead of an
 // exit; the message is left in q4_die_msg.
@@ -178,6 +179,7 @@ typedef struct {
     int htsize;
     Q4Region *reg;  // every mapping (whole shards or tensor windows), for no-copy Metal buffers
     int nreg, capreg;
+    int prefixed;  // some tensor names had the "language_model." prefix, which is stripped
 } Q4Store;
 
 // 1: map each shard whole (the Mac default; experts can then be copied from the page cache).
@@ -244,7 +246,10 @@ static void q4_store_open(const char *model_dir, Q4Store *st) {
             }
             Q4Tensor *T = &st->t[st->nt++];
             memset(T, 0, sizeof(*T));
-            T->name = strdup(k.UTF8String);
+            // Unsloth's 7 December 2026 layout (like mlx-vlm saves) prefixes the text model's tensors.
+            const char *name = k.UTF8String;
+            if (!strncmp(name, "language_model.", 15)) name += 15, st->prefixed = 1;
+            T->name = strdup(name);
             T->file = fi;
             NSArray *o = v[@"data_offsets"];
             T->off = 8 + hlen + [o[0] unsignedLongLongValue];
@@ -262,7 +267,11 @@ static void q4_store_open(const char *model_dir, Q4Store *st) {
     for (int i = 0; i < st->htsize; i++) st->ht[i] = -1;
     for (int i = 0; i < st->nt; i++) {
         uint32_t h = q4_hash(st->t[i].name) & (st->htsize - 1);
-        while (st->ht[h] >= 0) h = (h + 1) & (st->htsize - 1);
+        while (st->ht[h] >= 0) {
+            if (!strcmp(st->t[st->ht[h]].name, st->t[i].name))
+                q4_die("tensor %s appears twice: are shards from two layouts in one folder?", st->t[i].name);
+            h = (h + 1) & (st->htsize - 1);
+        }
         st->ht[h] = i;
     }
 }
@@ -459,8 +468,10 @@ static void q4_rope(float *x, int rd, double pos, double theta) {
 
 typedef struct {
     QT down, up;    // input_mix_weight_down (hc*d -> lowrank [+ hc]), input_mix_weight_up (lowrank -> hc*d)
-    float *norm_w;  // hc_norm weight [hc*d], folded 1 + w
+    QT inj;         // block_inject_weight (hc*d -> hc): the inject rows, when stored apart (split)
+    float *norm_w;  // hc_norm weight [hc*d], folded 1 + w (see q4_fold_norms)
     int combine;    // has the inject rows
+    int split;      // combines, with the inject rows in inj rather than as the last hc rows of down
 } Q4HC;
 
 // One stacked expert projection on disk: expert e's weight/scales/biases at off + e * stride.
@@ -491,12 +502,30 @@ typedef struct {
     int n_heads, head_dim;
     int64_t sizes[Q4_MAX_PLE_HEADS];
     uint64_t mult[3];
+    int packed, ngroups, bits;  // one row; the same in every head
+    // Where row r of head h is: one table per head (seg_rows 0: segment h, row r), or, in Unsloth's
+    // 7 December 2026 layout, row start[h] + r of one table cut into shards of seg_rows rows.
+    int64_t start[Q4_MAX_PLE_HEADS], seg_rows;
+    int nseg;
     struct {
         int file;
         uint64_t w_off, s_off, b_off;
-        int packed, ngroups, bits;
-    } table[Q4_MAX_PLE_HEADS];
+    } seg[Q4_MAX_PLE_SEGS];
 } Q4Engram;
+
+// File and byte offsets of row r of engram head h.
+static inline void q4_engram_loc(const Q4Engram *E, int h, int64_t r, int *file, uint64_t *wo, uint64_t *so, uint64_t *bo) {
+    int64_t s = h, local = r;
+    if (E->seg_rows) {
+        const int64_t g = E->start[h] + r;
+        s = g / E->seg_rows, local = g % E->seg_rows;
+    }
+    const uint64_t wb = (uint64_t)E->packed * 4, sb = (uint64_t)E->ngroups * 2;
+    *file = E->seg[s].file;
+    *wo = E->seg[s].w_off + (uint64_t)local * wb;
+    *so = E->seg[s].s_off + (uint64_t)local * sb;
+    *bo = E->seg[s].b_off + (uint64_t)local * sb;
+}
 
 typedef struct {
     Q4Config c;
@@ -528,8 +557,14 @@ static void q4_load_hc(Q4Model *m, Q4HC *h, const char *prefix, int combine) {
     const Q4Config *c = &m->c;
     char n[256];
     const int hcd = c->hc * c->hidden;
+    snprintf(n, sizeof n, "%s.block_inject_weight.weight", prefix);
+    h->split = combine && q4_find(&m->st, n);  // Unsloth's 7 December 2026 layout stores the inject rows apart
+    if (h->split) {
+        snprintf(n, sizeof n, "%s.block_inject_weight", prefix);
+        h->inj = q4_qt(&m->st, n, c->group_size, c->hc, hcd);
+    }
     snprintf(n, sizeof n, "%s.input_mix_weight_down", prefix);
-    h->down = q4_qt(&m->st, n, c->group_size, c->hc_lowrank + (combine ? c->hc : 0), hcd);
+    h->down = q4_qt(&m->st, n, c->group_size, c->hc_lowrank + (combine && !h->split ? c->hc : 0), hcd);
     snprintf(n, sizeof n, "%s.input_mix_weight_up", prefix);
     h->up = q4_qt(&m->st, n, c->group_size, hcd, c->hc_lowrank);
     snprintf(n, sizeof n, "%s.hc_norm.weight", prefix);
@@ -558,6 +593,66 @@ static void q4_load_expert_proj(Q4Model *m, Q4ExpertProj *e, const char *prefix,
     e->w_stride = T[0]->nbytes / m->c.n_experts;
     e->s_stride = T[1]->nbytes / m->c.n_experts;
     e->b_stride = T[2]->nbytes / m->c.n_experts;
+}
+
+// An int64 vector stored with the checkpoint must equal what the engine computes (absent: nothing to check).
+static void q4_check_i64(Q4Store *st, const char *prefix, const char *name, const int64_t *expect, int n) {
+    char k[320];
+    snprintf(k, sizeof k, "%s.%s", prefix, name);
+    Q4Tensor *T = q4_find(st, k);
+    if (!T) return;
+    if (strcmp(T->dtype, "I64") || T->nbytes != (uint64_t)n * 8 || n > 64) q4_die("%s: expected %d int64 values", k, n);
+    int64_t v[64];
+    memcpy(v, q4_ptr(st, T), (size_t)n * 8);
+    for (int i = 0; i < n; i++)
+        if (v[i] != expect[i])
+            q4_die("%s[%d] is %lld, but the engine computes %lld: check the hash seed and table sizes", k, i, (long long)v[i],
+                   (long long)expect[i]);
+}
+
+// Norm weights. mlx-lm saves the ten kinds below folded: the stored value is the scale, 1 + w. HF, mlx-vlm and
+// Unsloth's 7 December 2026 layout store w. Nothing in the files says which, so the "language_model." prefix
+// marks the unfolded layout, cross-checked against the QSA q/k norms (about 1.2 folded, 0.2 unfolded in every
+// build seen); if the two disagree, refuse rather than guess. linear_attn.norm is a plain scale in both.
+static void q4_fold_norms(Q4Model *m) {
+    const Q4Config *c = &m->c;
+    const int hcd = c->hc * c->hidden;
+    double sum = 0;
+    int64_t cnt = 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        const Q4Layer *L = &m->L[l];
+        if (!c->is_attn[l]) continue;
+        for (int i = 0; i < c->head_dim; i++) sum += L->q_norm[i] + L->k_norm[i], cnt += 2;
+        for (int i = 0; i < c->idx_dim; i++) sum += L->iq_norm[i] + L->ik_norm[i], cnt += 2;
+    }
+    if (!cnt) q4_die("no attention layers to check the norm weights against");
+    const double mean = sum / (double)cnt;
+    const int unfolded = mean < 0.7;
+    if (unfolded != m->st.prefixed)
+        q4_die("can't tell how this checkpoint stores its norm weights: its tensor names suggest %s, but the attention "
+               "norms average %.3f, which suggests %s", m->st.prefixed ? "w" : "1 + w", mean, unfolded ? "w" : "1 + w");
+    if (!unfolded) return;
+#define Q4_PLUS1(p, n)                                                        \
+    do {                                                                      \
+        for (int64_t i_ = 0; i_ < (int64_t)(n); i_++) (p)[i_] += 1.0f;        \
+    } while (0)
+    Q4_PLUS1(m->mixer.norm_w, hcd);
+    for (int l = 0; l < c->n_layers; l++) {
+        Q4Layer *L = &m->L[l];
+        Q4_PLUS1(L->hc_attn.norm_w, hcd);
+        Q4_PLUS1(L->hc_mlp.norm_w, hcd);
+        if (!c->is_attn[l]) continue;
+        Q4_PLUS1(L->q_norm, c->head_dim);
+        Q4_PLUS1(L->k_norm, c->head_dim);
+        Q4_PLUS1(L->iq_norm, c->idx_dim);
+        Q4_PLUS1(L->ik_norm, c->idx_dim);
+    }
+    if (c->ple_layer >= 0) {
+        Q4_PLUS1(m->ple.norm_key, hcd);
+        Q4_PLUS1(m->ple.norm_query, hcd);
+        Q4_PLUS1(m->ple.norm_conv, hcd);
+    }
+#undef Q4_PLUS1
 }
 
 static void q4_load(Q4Model *m, const char *dir) {
@@ -638,24 +733,58 @@ static void q4_load(Q4Model *m, const char *dir) {
         const uint64_t seed = (uint64_t)c->seed + 10007ull * 0;
         for (int i = 0; i < c->ngram; i++)
             E->mult[i] = 2 * (q4_splitmix64(seed + 0x9E3779B97F4A7C15ull * (uint64_t)(i + 1)) % half) + 1;
-        for (int h = 0; h < E->n_heads; h++) {
+        // The table: one tensor per head, or (Unsloth's 7 December 2026 layout) the heads' rows end to end in
+        // equal shards, stored with the head offsets, sizes and hash multipliers, which must match ours.
+        snprintf(n, sizeof n, "%s.ple_embedding.ngram_embedding.weight_scale", p);
+        if (q4_find(&m->st, n)) q4_die("%s: an engram weight scale isn't supported", n);
+        snprintf(n, sizeof n, "%s.ple_embedding.ngram_embedding.0.weight", p);
+        const int per_head = q4_find(&m->st, n) != NULL;
+        int64_t total = 0;
+        for (int h = 0; h < E->n_heads; h++) E->start[h] = total, total += E->sizes[h];
+        int nseg = E->n_heads;
+        if (!per_head) {
+            q4_check_i64(&m->st, p, "ple_embedding.ngram_heads_offsets", E->start, E->n_heads);
+            q4_check_i64(&m->st, p, "ple_embedding.ngram_heads_vocab_sizes", E->sizes, E->n_heads);
+            int64_t mult[3];
+            for (int i = 0; i < c->ngram && i < 3; i++) mult[i] = (int64_t)E->mult[i];
+            q4_check_i64(&m->st, p, "ple_embedding.layer_multipliers", mult, c->ngram);
+            for (nseg = 0;; nseg++) {
+                snprintf(n, sizeof n, "%s.ple_embedding.ngram_embedding.shards.%d.weight", p, nseg);
+                if (!q4_find(&m->st, n)) break;
+            }
+        }
+        if (nseg < 1 || nseg > Q4_MAX_PLE_SEGS) q4_die("%s: %d engram table pieces", p, nseg);
+        E->nseg = nseg;
+        for (int s = 0; s < nseg; s++) {
             Q4Tensor *T[3];
             const char *sfx[3] = {"weight", "scales", "biases"};
             for (int i = 0; i < 3; i++) {
-                snprintf(n, sizeof n, "%s.ple_embedding.ngram_embedding.%d.%s", p, h, sfx[i]);
+                if (per_head) snprintf(n, sizeof n, "%s.ple_embedding.ngram_embedding.%d.%s", p, s, sfx[i]);
+                else snprintf(n, sizeof n, "%s.ple_embedding.ngram_embedding.shards.%d.%s", p, s, sfx[i]);
                 T[i] = q4_need(&m->st, n);
-                if (T[i]->shape[0] != E->sizes[h]) q4_die("%s: %lld rows, hash expects %lld", n, T[i]->shape[0], E->sizes[h]);
+                if (T[i]->shape[0] != T[0]->shape[0]) q4_die("%s: row count differs from its weights", n);
             }
-            E->table[h].file = T[0]->file;
-            E->table[h].w_off = T[0]->off;
-            E->table[h].s_off = T[1]->off;
-            E->table[h].b_off = T[2]->off;
-            E->table[h].packed = (int)T[0]->shape[1];
-            E->table[h].ngroups = (int)T[1]->shape[1];
-            E->table[h].bits = E->table[h].packed * 32 / (E->table[h].ngroups * gs);
-            if (E->table[h].ngroups * gs != E->head_dim) q4_die("engram head %d: width mismatch", h);
+            const int64_t rows = T[0]->shape[0];
+            if (per_head && rows != E->sizes[s]) q4_die("%s: %lld rows, hash expects %lld", n, rows, E->sizes[s]);
+            if (!per_head && s == 0) E->seg_rows = rows;
+            if (!per_head && rows != E->seg_rows) q4_die("%s: engram shards of different sizes", n);
+            const int packed = (int)T[0]->shape[1], ngroups = (int)T[1]->shape[1];
+            if (s == 0) E->packed = packed, E->ngroups = ngroups, E->bits = packed * 32 / (ngroups * gs);
+            if (packed != E->packed || ngroups != E->ngroups) q4_die("%s: row format differs between engram tables", n);
+            E->seg[s].file = T[0]->file;
+            E->seg[s].w_off = T[0]->off;
+            E->seg[s].s_off = T[1]->off;
+            E->seg[s].b_off = T[2]->off;
         }
+        if (E->ngroups * gs != E->head_dim) q4_die("engram rows: width mismatch");
+        if (E->packed * 4 > 512 || E->ngroups > 16) q4_die("engram rows wider than the row buffers");
+        if (!per_head && (int64_t)nseg * E->seg_rows < total)
+            q4_die("engram table: %lld rows in %d shards, the heads need %lld", (long long)nseg * E->seg_rows, nseg, (long long)total);
     }
+    q4_fold_norms(m);
+    if (m->st.prefixed)
+        fprintf(stderr, "qwen4: prefixed layout: inject rows %s, engram table in %d %s, norm weights stored as w (1 added)\n",
+                m->L[0].hc_attn.split ? "split" : "combined", m->ple.nseg, m->ple.seg_rows ? "shards" : "per-head tables");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -744,7 +873,7 @@ static void q4_write_file(const char *dir, const char *name, const void *data, s
 // inject[S][hc] = 2 * sigmoid(down(n)[lr:] / hc) when the HC combines.
 static void q4_hc(Q4Model *m, Q4HC *H, const float *h, int S, float *x, float *inject) {
     const Q4Config *c = &m->c;
-    const int d = c->hidden, hc = c->hc, hcd = hc * d, lr = c->hc_lowrank, nd = H->down.out;
+    const int d = c->hidden, hc = c->hc, hcd = hc * d, lr = c->hc_lowrank, nd = H->down.out + (H->split ? H->inj.out : 0);
     const float eps = c->eps;
     float *nrm = q4_alloc((size_t)S * hcd * 4), *dn = q4_alloc((size_t)S * nd * 4);
     float *t = q4_alloc((size_t)S * lr * 4), *w = q4_alloc((size_t)S * hcd * 4);
@@ -752,7 +881,18 @@ static void q4_hc(Q4Model *m, Q4HC *H, const float *h, int S, float *x, float *i
         for (int st = 0; st < hc; st++)
             q4_rmsnorm(h + s * hcd + st * d, H->norm_w + st * d, d, eps, nrm + s * hcd + st * d);
     });
-    q4_matmul(&H->down, nrm, S, dn);
+    if (H->split) {  // the down rows, then the inject rows, as the combined tensor orders them
+        float *a = q4_alloc((size_t)S * lr * 4), *b = q4_alloc((size_t)S * hc * 4);
+        q4_matmul(&H->down, nrm, S, a);
+        q4_matmul(&H->inj, nrm, S, b);
+        for (size_t s = 0; s < (size_t)S; s++) {
+            memcpy(dn + s * nd, a + s * lr, (size_t)lr * 4);
+            memcpy(dn + s * nd + lr, b + s * hc, (size_t)hc * 4);
+        }
+        free(a), free(b);
+    } else {
+        q4_matmul(&H->down, nrm, S, dn);
+    }
     for (size_t s = 0; s < (size_t)S; s++)
         for (int j = 0; j < lr; j++) t[s * lr + j] = q4_silu(dn[s * nd + j] / (float)hc);
     q4_matmul(&H->up, t, S, w);
@@ -1185,14 +1325,17 @@ static void q4_engram(Q4Model *m, Q4State *s, const int *ids, int S, const float
     dispatch_apply(S, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
         for (int h = 0; h < nh; h++) {
             const int64_t r = rows[t * nh + h];
-            const int wb = E->table[h].packed * 4, sb = E->table[h].ngroups * 2;
+            const int wb = E->packed * 4, sb = E->ngroups * 2;
             uint8_t w[512];
             uint16_t sc[16], bi[16];
-            const int fd = m->st.fd[E->table[h].file];
-            q4_pread_all(fd, w, wb, E->table[h].w_off + (uint64_t)r * wb);
-            q4_pread_all(fd, sc, sb, E->table[h].s_off + (uint64_t)r * sb);
-            q4_pread_all(fd, bi, sb, E->table[h].b_off + (uint64_t)r * sb);
-            QT q = q4_qt_from((const uint32_t *)w, sc, bi, 1, E->table[h].packed, E->table[h].ngroups, gs);
+            int file;
+            uint64_t wo, so, bo;
+            q4_engram_loc(E, h, r, &file, &wo, &so, &bo);
+            const int fd = m->st.fd[file];
+            q4_pread_all(fd, w, wb, wo);
+            q4_pread_all(fd, sc, sb, so);
+            q4_pread_all(fd, bi, sb, bo);
+            QT q = q4_qt_from((const uint32_t *)w, sc, bi, 1, E->packed, E->ngroups, gs);
             q4_deq_row(&q, 0, emb + t * c->ple_dim + h * hd);
         }
     });

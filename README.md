@@ -44,13 +44,13 @@ The engine was checked against a reference running the same weights: mlx-lm's Qw
 ## Requirements
 
 - An Apple Silicon Mac, macOS 15 or later. Built with Xcode 27.2 and Swift 6.4.
-- The weights: [`unsloth/Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit) at revision `f8a50650`, 34 GB. The engine reads `config.json`, `tokenizer.json` and `model-*.safetensors` from that folder as downloaded, with no conversion step.
-- **Download that revision.** On 7 December 2026 Unsloth re-saved the repo in a new layout: the same quantized weights, but with new tensor names, some tensors split, and some norm weights stored 1.0 lower. The engine doesn't read that layout yet, and stops at load with `tensor ... not found`. The command below fetches the last revision before that, and skips the vision tower, which the engine doesn't use.
+- The weights: [`unsloth/Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit), 34 GB. The engine reads `config.json`, `tokenizer.json` and `model-*.safetensors` from that folder as downloaded, with no conversion step.
+- **Either of Unsloth's layouts works.** On 7 December 2026 Unsloth re-saved the repo with new tensor names, some tensors split, and some norm weights stored 1.0 lower; the quantized weights are byte-for-byte the same. The engine reads both and gives bit-identical output, so a copy downloaded before then doesn't need replacing. It doesn't use the MTP or vision files, so the command below leaves them out.
 - For the iPhone or iPad: iOS or iPadOS 18 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and about 35 GB free on the device. Tested on an iPhone 18 Pro (12 GB) and an iPad Pro 11-inch with M2 (8 GB).
 
 ```bash
-hf download unsloth/Qwen4-35B-A3B-MLX-4bit --revision f8a506500fc92edbc677b9155bf561745b85d942 \
-  --exclude "model-vision.safetensors" --local-dir models/Qwen4-35B-A3B-MLX-4bit
+hf download unsloth/Qwen4-35B-A3B-MLX-4bit --exclude "model-mtp.safetensors" --exclude "model-vision.safetensors" \
+  --local-dir models/Qwen4-35B-A3B-MLX-4bit
 ```
 
 ## Mac

@@ -40,9 +40,9 @@ typedef struct {
 } Q4GQ;
 
 typedef struct {
-    Q4GQ down, up;
+    Q4GQ down, up, inj;  // inj: the inject rows, when stored apart (split)
     Q4GB norm;
-    int combine;
+    int combine, split;
 } Q4GH;
 
 typedef struct {
@@ -267,7 +267,8 @@ static Q4GB q4g_copy(Q4GPU *g, const float *p, size_t n) {
 
 static Q4GH q4g_hc(Q4GPU *g, const Q4HC *h) {
     const Q4Config *c = &g->m->c;
-    return (Q4GH){q4g_qt(g, &h->down), q4g_qt(g, &h->up), q4g_copy(g, h->norm_w, (size_t)c->hc * c->hidden), h->combine};
+    return (Q4GH){q4g_qt(g, &h->down), q4g_qt(g, &h->up), h->split ? q4g_qt(g, &h->inj) : (Q4GQ){0},
+                  q4g_copy(g, h->norm_w, (size_t)c->hc * c->hidden), h->combine, h->split};
 }
 
 static id<MTLComputePipelineState> q4g_pipe(Q4GPU *g, id<MTLLibrary> lib, NSString *name) {
@@ -554,9 +555,11 @@ static void q4g_threads2(id<MTLComputeCommandEncoder> e, NSUInteger nx, NSUInteg
 static void q4g_bind(id<MTLComputeCommandEncoder> e, id<MTLBuffer> b, NSUInteger off, int i) { [e setBuffer:b offset:off atIndex:i]; }
 
 // Y[t] = W X[t] for n_tok tokens (dense), X/Y row strides in floats.
-static void q4g_mm(id<MTLComputeCommandEncoder> e, Q4GPU *g, const Q4GQ *q, id<MTLBuffer> x, NSUInteger xo, uint x_stride,
-                   id<MTLBuffer> y, NSUInteger yo, uint y_stride, int n_tok) {
-    if (g->gemm && n_tok > 1 && q->out >= 64) {  // prefill GEMM, tiles of 64 rows x 32 or 64 tokens
+// gemm_rows: the row count that picks the kernel, normally q->out. Rows stored apart from a tensor they
+// belong to (the split inject rows) pass the whole tensor's, so they take its kernel and its exact sums.
+static void q4g_mm_k(id<MTLComputeCommandEncoder> e, Q4GPU *g, const Q4GQ *q, id<MTLBuffer> x, NSUInteger xo, uint x_stride,
+                     id<MTLBuffer> y, NSUInteger yo, uint y_stride, int n_tok, int gemm_rows) {
+    if (g->gemm && n_tok > 1 && gemm_rows >= 64) {  // prefill GEMM, tiles of 64 rows x 32 or 64 tokens
         const int tt = g->dense_tt ? g->dense_tt : 32;  // 64-token tiles measured 2x slower (M2 Max)
         [e setComputePipelineState:g->p_mg[q->bits][tt == 64 ? 2 : tt == 32 ? 1 : 0]];
         q4g_bind(e, q->w.b, q->w.off, 0), q4g_bind(e, q->s.b, q->s.off, 1), q4g_bind(e, q->b.b, q->b.off, 2);
@@ -575,6 +578,11 @@ static void q4g_mm(id<MTLComputeCommandEncoder> e, Q4GPU *g, const Q4GQ *q, id<M
     [e setBytes:&a length:sizeof a atIndex:5];
     q4g_bind(e, g->seg, 0, 6), q4g_bind(e, g->idx, 0, 7);
     [e dispatchThreadgroups:MTLSizeMake((q->out + 7) / 8, (n_tok + T - 1) / T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void q4g_mm(id<MTLComputeCommandEncoder> e, Q4GPU *g, const Q4GQ *q, id<MTLBuffer> x, NSUInteger xo, uint x_stride,
+                   id<MTLBuffer> y, NSUInteger yo, uint y_stride, int n_tok) {
+    q4g_mm_k(e, g, q, x, xo, x_stride, y, yo, y_stride, n_tok, q->out);
 }
 
 // Expert projection pj over the staged experts (segments in g->seg / g->idx); the grid comes from
@@ -611,13 +619,15 @@ static void q4g_copy_rows(id<MTLComputeCommandEncoder> e, Q4GPU *g, id<MTLBuffer
 // Gated residual for S tokens: x = mix of the normalised streams; inject per stream when combining.
 static void q4g_hc_enc(id<MTLComputeCommandEncoder> e, Q4GPU *g, const Q4GH *H, int S, id<MTLBuffer> x, id<MTLBuffer> inject) {
     const Q4Config *c = &g->m->c;
-    const uint d = c->hidden, hc = c->hc, lr = c->hc_lowrank, nd = H->down.out;
+    const uint d = c->hidden, hc = c->hc, lr = c->hc_lowrank, nd = H->down.out + (H->split ? H->inj.out : 0);
     [e setComputePipelineState:g->p_norm];
     q4g_bind(e, g->h, 0, 0), q4g_bind(e, H->norm.b, H->norm.off, 1), q4g_bind(e, g->n, 0, 2);
     Q4GNormArgs na = {d, d, d, hc, c->eps};
     [e setBytes:&na length:sizeof na atIndex:3];
     q4g_groups(e, (NSUInteger)S * hc, 1, 256);
-    q4g_mm(e, g, &H->down, g->n, 0, hc * d, g->dn, 0, nd, S);
+    q4g_mm_k(e, g, &H->down, g->n, 0, hc * d, g->dn, 0, nd, S, nd);
+    if (H->split)  // the inject rows go after the down rows, as in the combined tensor
+        q4g_mm_k(e, g, &H->inj, g->n, 0, hc * d, g->dn, (NSUInteger)H->down.out * 4, nd, S, nd);
     [e setComputePipelineState:g->p_premix];
     q4g_bind(e, g->dn, 0, 0), q4g_bind(e, g->t, 0, 1), q4g_bind(e, inject ? inject : g->ia, 0, 2);
     uint pa[4] = {lr, hc, (uint)(H->combine && inject), nd};
@@ -790,15 +800,17 @@ static void q4g_engram_cpu(Q4GPU *g, const int *ids, int S) {
     float *emb = g->pemb.contents;
     dispatch_apply((size_t)S * nh, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         const size_t t = i / nh, h = i % nh;
-        const int wb = E->table[h].packed * 4, sb = E->table[h].ngroups * 2;
+        const int wb = E->packed * 4, sb = E->ngroups * 2;
         uint8_t w[512];
         uint16_t sc[16], bi[16];
-        const int fd = m->st.fd[E->table[h].file];
-        const int64_t r = rows[i];
-        q4_pread_all(fd, w, wb, E->table[h].w_off + (uint64_t)r * wb);
-        q4_pread_all(fd, sc, sb, E->table[h].s_off + (uint64_t)r * sb);
-        q4_pread_all(fd, bi, sb, E->table[h].b_off + (uint64_t)r * sb);
-        QT q = q4_qt_from((const uint32_t *)w, sc, bi, 1, E->table[h].packed, E->table[h].ngroups, m->c.group_size);
+        int file;
+        uint64_t wo, so, bo;
+        q4_engram_loc(E, (int)h, rows[i], &file, &wo, &so, &bo);
+        const int fd = m->st.fd[file];
+        q4_pread_all(fd, w, wb, wo);
+        q4_pread_all(fd, sc, sb, so);
+        q4_pread_all(fd, bi, sb, bo);
+        QT q = q4_qt_from((const uint32_t *)w, sc, bi, 1, E->packed, E->ngroups, m->c.group_size);
         q4_deq_row(&q, 0, emb + t * pd + h * hd);
     });
 }
